@@ -14,7 +14,7 @@ import { BG, decode, downscaleChain, hexOf, extOf, isImageName, isVideoName, MIM
 import { enqueue, hasJob, JobCancelled, registerJob, type ChainStep, type JobContext } from "../jobs";
 import { loadSettings, kvGet, kvSet, type AppSettings } from "../settings";
 import { readExif, resolveDate } from "./dates";
-import { filterStream } from "./import_filter";
+import { filterStream, warmFilter } from "./import_filter";
 import { PhashIndex, phashFromCanvas } from "./phash";
 import { timed } from "../perf";
 
@@ -432,6 +432,7 @@ export async function runIngestSession(ctx: JobContext, sessionId: number, files
   const sess = db.get("import_sessions", sessionId);
   if (!sess) throw new Error(`import session ${sessionId} not found`);
   const settings = loadSettings();
+  if (settings.filter_uploads && !(globalThis as { __plNoWarm?: boolean }).__plNoWarm) warmFilter(); // compile pose/CLIP while the index loads
   const index = loadIngestIndex();
   const counts: Record<string, number> = { ...(sess.counts ?? {}) };
   counts.files = files.length;

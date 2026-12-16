@@ -17,7 +17,7 @@ import { hasJob, JobCancelled, runInline, type JobContext } from "../jobs";
 import { kvGet, kvSet, loadSettings, type AppSettings } from "../settings";
 import { utcToLocal } from "./dates";
 import { ingestFile, loadIngestIndex, processingChain } from "./ingest";
-import { closePrepared, filterNote, filterStream, FILTER_BATCH, preparePhoto, resetFilterNote, scorePrepared, type Prepared, type ScoreOut } from "./import_filter";
+import { closePrepared, filterNote, filterStream, warmFilter, FILTER_BATCH, preparePhoto, resetFilterNote, scorePrepared, type Prepared, type ScoreOut } from "./import_filter";
 import { dosTimeMs, ZipReader, type ZipEntry } from "./zipread";
 
 export const META_NAMES = new Set(["memories_history.json"]);
@@ -463,6 +463,7 @@ export async function runImport(ctx: JobContext, sid: number, deferCompletion = 
 
   db.delete("kv", stagedInfoKey(sid)); // the hashes now live in the candidate rows
   // phase 2: score pending candidates in batches
+  if (!(globalThis as { __plNoWarm?: boolean }).__plNoWarm) warmFilter();
   const pending = db.where("candidates", (c) => c.session_id === sid && c.decision === "pending").sort((a, b) => a.id - b.id);
   const total = pending.length;
   ctx.progress(0, total, `Scoring ${total} images (loading models)`);
@@ -583,6 +584,7 @@ async function unpackAll(ctx: JobContext, sid: number) {
   let sess = sessionOrThrow(sid);
   const opts = { ...(sess.options ?? {}) } as Record<string, unknown>;
   const zips = (opts.zips ?? []) as ZipRef[];
+  if (!(globalThis as { __plNoWarm?: boolean }).__plNoWarm) warmFilter(); // compile pose/CLIP while the zip unpacks
   sess.status = "running";
   sess.job_id = ctx.jobId;
   sess.root_path = stagingPrefix(sid);

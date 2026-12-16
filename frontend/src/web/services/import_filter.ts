@@ -22,6 +22,21 @@ import { positiveProbability, PromptsUnavailable } from "./clip";
 import * as PF from "./physique_filter";
 import { detectPoses } from "./pose";
 import { fromImageData, type Raster } from "./raster";
+import { FilterPool } from "./filter_pool";
+import { warmPose } from "./pose";
+import { prepareClip } from "./clip";
+import { makeCanvas, ctx2d } from "../imaging";
+
+/**
+ * Start loading/compiling the filter's models now (CLIP session + shaders, the numPoses=2 pose
+ * instance), so the first scored photo does not wait for them. Fire and forget; never throws.
+ */
+let t0Filter = 0;
+export function warmFilter(): void {
+  t0Filter ||= performance.now();
+  void prepareClip().catch(() => undefined);
+  void warmPose({ numPoses: 2, masks: false }).catch(() => undefined);
+}
 
 export const MOBILE_PROFILE =
   typeof navigator !== "undefined" &&
@@ -89,7 +104,7 @@ export function poseDecisive(clip: number, s: FS): "auto_accept" | "auto_reject"
  */
 export async function preparePhoto(
   blob: Blob,
-  opts: { sha256?: string; skip?: (sha256: string) => boolean } = {},
+  opts: { sha256?: string; skip?: (sha256: string) => boolean; pool?: FilterPool | null } = {},
 ): Promise<Prepared> {
   const t0 = performance.now();
   let bytes: ArrayBuffer;
@@ -101,6 +116,19 @@ export async function preparePhoto(
     return { sha256: sha ?? "", bytes: new ArrayBuffer(0), error: `unreadable: ${(e as Error).message}`.slice(0, 300) };
   }
   if (opts.skip?.(sha)) return { sha256: sha, bytes, skipped: true };
+  if (opts.pool) {
+    try {
+      const d = await opts.pool.decode(blob, FILTER_LONG_SIDE);
+      const canvas = makeCanvas(d.w, d.h);
+      const raster = { w: d.w, h: d.h, data: new Uint8ClampedArray(d.pixels) };
+      ctx2d(canvas).putImageData(new ImageData(raster.data as Uint8ClampedArray<ArrayBuffer>, d.w, d.h), 0, 0);
+      perfAdd("filter.prepare", performance.now() - t0);
+      perfAdd("filter.prepare.worker", d.ms);
+      return { sha256: sha, bytes, bitmap: d.bitmap, canvas, raster };
+    } catch {
+      /* worker failed: decode here */
+    }
+  }
   let bitmap: ImageBitmap | undefined;
   try {
     bitmap = await decode(blob);
@@ -168,6 +196,8 @@ export interface StreamOptions<T> {
   consume: (items: T[], prepared: Prepared[], scores: (ScoreOut | null)[]) => Promise<void>;
   checkCancelled?: () => Promise<void>;
   batchSize?: number;
+  /** false: decode on the main thread (benchmarks, fallback). */
+  pool?: boolean;
   settings: AppSettings;
 }
 
@@ -176,15 +206,17 @@ export interface StreamOptions<T> {
  * runs while batch k+1 is scored. Stops at the first error (all bitmaps are closed).
  */
 export async function filterStream<T>(items: T[], o: StreamOptions<T>): Promise<void> {
+  const t0Stream = performance.now();
   const B = Math.max(1, o.batchSize ?? FILTER_BATCH);
   const batches: T[][] = [];
   for (let i = 0; i < items.length; i += B) batches.push(items.slice(i, i + B));
+  const pool = o.pool === false ? null : FilterPool.create(FilterPool.defaultSize());
   const prepare = (batch: T[]): Promise<Prepared[]> =>
     Promise.all(
       batch.map(async (it) => {
         const blob = await o.load(it);
         if (!blob) return { sha256: o.sha?.(it) ?? "", bytes: new ArrayBuffer(0), error: "staged file is gone" } as Prepared;
-        return preparePhoto(blob, { sha256: o.sha?.(it), skip: o.skip ? (s) => o.skip!(it, s) : undefined });
+        return preparePhoto(blob, { sha256: o.sha?.(it), skip: o.skip ? (s) => o.skip!(it, s) : undefined, pool });
       }),
     );
   let next: Promise<Prepared[]> | null = batches.length ? prepare(batches[0]) : null;
@@ -199,6 +231,7 @@ export async function filterStream<T>(items: T[], o: StreamOptions<T>): Promise<
       next = k + 1 < batches.length ? prepare(batches[k + 1]) : null;
       next?.catch(() => undefined);
       const scores = await scorePrepared(prepared, o.settings);
+      if (k === 0) { perfAdd("filter.t_first_scored", performance.now() - (t0Filter || t0Stream)); t0Filter = 0; }
       await tail; // consumers run in order, one at a time
       if (failure) throw failure;
       const items_k = batches[k];
@@ -217,5 +250,6 @@ export async function filterStream<T>(items: T[], o: StreamOptions<T>): Promise<
     await tail.catch(() => undefined);
     if (next) for (const p of await next.catch(() => [] as Prepared[])) closePrepared(p);
     for (const b of live) for (const p of b) closePrepared(p);
+    pool?.dispose();
   }
 }
