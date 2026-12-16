@@ -2,6 +2,7 @@ import { useState, type ReactNode } from "react";
 import { useNavigate } from "react-router";
 import { ArrowLeft, ArrowRight, Crosshair, Film, Layers, ListChecks, Lock, Sparkles, Upload, type LucideIcon } from "lucide-react";
 import { useOnboardingMutations } from "../../api/onboarding";
+import { IS_WEB } from "../../api/client";
 
 type Slide = { icon: LucideIcon; title: string; body: ReactNode };
 
@@ -20,8 +21,17 @@ const SLIDES: Slide[] = [
     title: "1. Bring in your photos",
     body: (
       <>
-        Drop photos or whole folders onto the <b>Import</b> page, point it at a folder on disk, or load your Snapchat Memories export. Originals are copied into the
-        app; your own files are never changed. The app then finds your joints in every photo and keeps the ones that show your physique.
+        {IS_WEB ? (
+          <>
+            Choose photos from your device on the <b>Import</b> page, or choose your Snapchat Memories export. Selected photos are stored in this browser; your original
+            files are never changed. The app then finds your joints in every photo and keeps the ones that show your physique.
+          </>
+        ) : (
+          <>
+            Drop photos or whole folders onto the <b>Import</b> page, point it at a folder on disk, or load your Snapchat Memories export. Originals are copied into
+            the app; your own files are never changed. The app then finds your joints in every photo and keeps the ones that show your physique.
+          </>
+        )}
       </>
     ),
   },
@@ -62,7 +72,9 @@ const SLIDES: Slide[] = [
   {
     icon: Lock,
     title: "Private by design",
-    body: <>Everything runs on this computer. No accounts, no uploads, no cloud. Your photos never leave this machine.</>,
+    body: IS_WEB
+      ? <>Photos and library data stay in this browser. There are no accounts; use Settings to save a backup.</>
+      : <>Everything runs on this computer. No accounts, no uploads, no cloud. Your photos never leave this machine.</>,
   },
 ];
 

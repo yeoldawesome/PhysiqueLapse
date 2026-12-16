@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { Link, useSearchParams } from "react-router";
 import { ChevronLeft, ChevronRight, Search, SlidersHorizontal, UserX, X } from "lucide-react";
+import { IS_WEB } from "../api/client";
 import { useBulk, useCategories, useDashboard, usePatchPhoto, usePhotos, type PhotoFilters } from "../api/queries";
 import PoseActions from "../components/PoseActions";
 import PoseExamples from "../components/PoseExamples";
@@ -287,7 +288,9 @@ export default function Library() {
             <Empty title={anyFilter ? "No photos match these filters" : "Your library is empty"}>
               {anyFilter
                 ? "Try loosening the filters."
-                : "Add photos on the Import page: drag and drop, pick a folder, or point at a folder on this computer."}
+                : IS_WEB
+                  ? "Add photos on the Import page: choose photos from your device or select a Snapchat export."
+                  : "Add photos on the Import page: drag and drop, pick a folder, or point at a folder on this computer."}
             </Empty>
           ) : (
             <PhotoGrid photos={photos} categories={cats} selected={selected} setSelected={setSelected} onOpen={setOpen} onAccept={setPose} size={narrow ? 104 : size} />

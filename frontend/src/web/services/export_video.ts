@@ -505,7 +505,7 @@ function setStatus(exportId: number, status: string): void {
 
 const stamp = (d = new Date()) => localIso(d).replace(/-/g, "").replace("T", "_").replace(/:/g, "");
 
-async function jobExport(ctx: JobContext, params: Record<string, unknown>) {
+async function runExport(ctx: JobContext, params: Record<string, unknown>) {
   const exportId = Number(params.export_id);
   const ex = db.get("exports", exportId);
   if (!ex) throw new Error("export not found");
@@ -581,8 +581,6 @@ async function jobExport(ctx: JobContext, params: Record<string, unknown>) {
     rendered.push(await toBlob(img, "image/jpeg", 0.95));
     ctx.progress(i, photos.length);
   }
-  setStatus(exportId, "running");
-
   // 2. timing
   const outFps = outputFps(fmt, fps, prm.frame_rate as number | null);
   const order = playOrder(rendered.length, !!prm.boomerang);
@@ -675,8 +673,6 @@ async function jobExport(ctx: JobContext, params: Record<string, unknown>) {
     }
   } catch (e) {
     for (const b of cache.values()) b.close();
-    setStatus(exportId, "failed");
-    await db.flush();
     throw e;
   }
   for (const b of cache.values()) b.close();
@@ -708,6 +704,18 @@ async function jobExport(ctx: JobContext, params: Record<string, unknown>) {
     path: `exports/${safe}`,
     encoder: how,
   };
+}
+
+async function jobExport(ctx: JobContext, params: Record<string, unknown>) {
+  const exportId = Number(params.export_id);
+  setStatus(exportId, "running");
+  try {
+    return await runExport(ctx, params);
+  } catch (e) {
+    setStatus(exportId, "failed");
+    await db.flush();
+    throw e;
+  }
 }
 
 registerJob("export_video", { lane: "cv", title: "Export time-lapse" }, jobExport);

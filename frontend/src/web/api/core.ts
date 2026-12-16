@@ -775,13 +775,39 @@ const MODEL_FILES: Record<string, string> = {
   face_recognizer: "face_recognition_sface_2021dec.onnx",
 };
 
-async function headSize(url: string): Promise<{ present: boolean; bytes: number }> {
+export async function headSize(url: string): Promise<{ present: boolean; bytes: number }> {
+  const ctIsHtml = (r: Response) => (r.headers.get("content-type") ?? "").toLowerCase().includes("text/html");
+  const length = (r: Response) => {
+    const n = Number(r.headers.get("content-length") ?? 0);
+    return Number.isFinite(n) && n > 0 ? n : 0;
+  };
   try {
     const ctrl = new AbortController();
     const t = setTimeout(() => ctrl.abort(), 3000);
-    const r = await fetch(url, { method: "HEAD", signal: ctrl.signal });
+    let r: Response;
+    try {
+      r = await fetch(url, { method: "HEAD", signal: ctrl.signal });
+    } finally {
+      clearTimeout(t);
+    }
+    if (r.ok) {
+      if (ctIsHtml(r)) return { present: false, bytes: 0 };
+      return { present: true, bytes: length(r) };
+    }
+  } catch {
+    // Try a one-byte range below for servers that reject HEAD.
+  }
+
+  try {
+    const ctrl = new AbortController();
+    const t = setTimeout(() => ctrl.abort(), 3000);
+    const r = await fetch(url, { method: "GET", headers: { Range: "bytes=0-0" }, signal: ctrl.signal });
     clearTimeout(t);
-    return { present: r.ok, bytes: Number(r.headers.get("content-length") ?? 0) || 0 };
+    if (!r.ok || ctIsHtml(r)) return { present: false, bytes: 0 };
+    const cr = r.headers.get("content-range");
+    const total = cr?.match(/\/(\d+)$/);
+    if (total) return { present: true, bytes: Number(total[1]) };
+    return { present: true, bytes: length(r) };
   } catch {
     return { present: false, bytes: 0 };
   }
@@ -807,7 +833,15 @@ export async function storageEstimate(): Promise<{ usage: number; quota: number;
 }
 
 type ModelInfo = Record<string, { path: string; present: boolean; bytes: number; name?: string }>;
-let modelCache: ModelInfo | null = null;
+
+async function clipModelStatus(): Promise<{ present: boolean; bytes: number }> {
+  const files = ["clip_web.json", "visual.int8w.onnx", "textual.int8.onnx"];
+  const checks = await Promise.all(files.map((f) => headSize(`${BASE}models/clip/${f}`)));
+  return {
+    present: checks.every((c) => c.present),
+    bytes: checks.reduce((n, c) => n + c.bytes, 0),
+  };
+}
 
 async function webGpuName(): Promise<string | null> {
   try {
@@ -834,17 +868,14 @@ function webGlAvailable(): boolean {
 route("GET", "/system", async () => {
   const st = loadSettings();
   const est = await storageEstimate();
-  if (!modelCache) {
-    const out: ModelInfo = {};
-    await Promise.all(
-      Object.entries(MODEL_FILES).map(async ([k, f]) => {
-        const path = `${BASE}models/${f}`;
-        out[k] = { path, ...(await headSize(path)) };
-      }),
-    );
-    out.clip = { path: `${BASE}models/clip/`, present: true, bytes: 0, name: "ViT-B-32 / laion2b_s34b_b79k (loaded on first use)" };
-    modelCache = out;
-  }
+  const out: ModelInfo = {};
+  await Promise.all(
+    Object.entries(MODEL_FILES).map(async ([k, f]) => {
+      const path = `${BASE}models/${f}`;
+      out[k] = { path, ...(await headSize(path)) };
+    }),
+  );
+  out.clip = { path: `${BASE}models/clip/`, ...(await clipModelStatus()), name: "ViT-B-32 / laion2b_s34b_b79k (loaded on first use)" };
   const gpu = await webGpuName();
   const deps = (pkg as { dependencies?: Record<string, string> }).dependencies ?? {};
   const free = est.quota ? Math.max(0, est.quota - est.usage) : 0;
@@ -856,7 +887,7 @@ route("GET", "/system", async () => {
     quota_mb: Math.round((est.quota / 1e6) * 10) / 10,
     persisted: est.persisted,
     photos: db.count("photos"),
-    models: modelCache,
+    models: out,
     active_pose_model: st.pose_model,
     ffmpeg: null,
     acceleration: {
@@ -898,8 +929,43 @@ route("POST", "/system/gpu-test", async (req) => {
   return { image_model: gpuTest };
 });
 
-// model files ship with the web app (downloaded by the browser on first use)
-route("GET", "/system/models", () => ({ missing: [], missing_mb: 0 }));
+// Model files ship with the web app; report deployment availability, never offer a download.
+route("GET", "/system/models", async () => {
+  const st = loadSettings();
+  const variant = st.pose_model === "lite" || st.pose_model === "heavy" ? st.pose_model : "full";
+  const poseKey = `pose_${variant}`;
+  const poseFile = MODEL_FILES[poseKey];
+  const poseCheck = await headSize(`${BASE}models/${poseFile}`);
+  const faceDetector = await headSize(`${BASE}models/${MODEL_FILES.face_detector}`);
+  const faceRecognizer = await headSize(`${BASE}models/${MODEL_FILES.face_recognizer}`);
+  const clip = await clipModelStatus();
+  const approx: Record<string, number> = {
+    pose_lite: 6,
+    pose_full: 10,
+    pose_heavy: 31,
+    face_detector: 1,
+    face_recognizer: 37,
+    clip: 576,
+  };
+  const labels: Record<string, string> = {
+    pose_lite: "pose model (lite)",
+    pose_full: "pose model (full)",
+    pose_heavy: "pose model (heavy)",
+    face_detector: "face detector",
+    face_recognizer: "face recognizer",
+    clip: "image model (CLIP)",
+  };
+  const checks: [string, boolean][] = [
+    [poseKey, poseCheck.present],
+    ["face_detector", faceDetector.present],
+    ["face_recognizer", faceRecognizer.present],
+    ["clip", clip.present],
+  ];
+  const missing = checks
+    .filter(([, present]) => !present)
+    .map(([key]) => ({ key, label: labels[key], approx_mb: approx[key] }));
+  return { missing, missing_mb: missing.reduce((n, m) => n + m.approx_mb, 0) };
+});
 route("POST", "/system/models/download", () => {
   throw new HttpError(501, "the web app downloads its models automatically on first use");
 });

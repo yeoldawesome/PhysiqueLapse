@@ -1,13 +1,14 @@
 import "fake-indexeddb/auto";
-import { beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { blobs, db, type PhotoRow } from "../db";
 import { handle } from "../router";
-import { applyPatch, seedLibrary, BUILTIN_CATEGORIES } from "../api/core";
+import { applyPatch, headSize, seedLibrary, BUILTIN_CATEGORIES } from "../api/core";
 import "../api/metrics";
 import "../api/imports";
 import "../api/backup";
+import "../api/exports";
 import { deletePhoto, newPhotoRow, processingChain } from "../services/ingest";
-import { readZipEntry, readZipIndex, ZipWriter, crc32 } from "../api/backup";
+import { readZipEntry, readZipIndex, ZipWriter, crc32, crc32Blob, BACKUP_FORMAT, BACKUP_VERSION } from "../api/backup";
 
 async function call<T = any>(method: string, url: string, body?: unknown): Promise<{ status: number; data: T }> {
   const r = await handle(method, url, new Headers(body !== undefined ? { "content-type": "application/json" } : {}), body ?? null);
@@ -19,6 +20,69 @@ function photo(fields: Partial<PhotoRow>): PhotoRow {
   const sha = Math.random().toString(16).slice(2).padEnd(64, "0");
   return db.insert("photos", newPhotoRow({ sha256: sha, original_filename: "x.jpg", ext: "jpg", ...fields }));
 }
+
+describe("system model asset status", () => {
+  it("does not mistake an HTML fallback for a deployed model", async () => {
+    const oldFetch = globalThis.fetch;
+    vi.stubGlobal("fetch", vi.fn(async (_url: string, init?: RequestInit) =>
+      init?.method === "HEAD"
+        ? new Response("", { status: 200, headers: { "content-type": "text/html", "content-length": "12345" } })
+        : new Response("", { status: 200, headers: { "content-type": "text/html", "content-length": "12345" } }),
+    ));
+    await expect(headSize("/models/missing.task")).resolves.toEqual({ present: false, bytes: 0 });
+    vi.unstubAllGlobals();
+    globalThis.fetch = oldFetch;
+  });
+
+  it("uses real response headers and range totals for present assets", async () => {
+    const oldFetch = globalThis.fetch;
+    vi.stubGlobal("fetch", vi.fn(async (_url: string, init?: RequestInit) =>
+      init?.method === "HEAD"
+        ? new Response("", { status: 200, headers: { "content-type": "application/octet-stream", "content-length": "5777746" } })
+        : new Response("", { status: 206, headers: { "content-range": "bytes 0-0/5777746" } }),
+    ));
+    await expect(headSize("/models/pose_landmarker_lite.task")).resolves.toEqual({ present: true, bytes: 5777746 });
+    vi.unstubAllGlobals();
+    globalThis.fetch = oldFetch;
+  });
+
+  it("reports missing and present assets from the shipped model paths", async () => {
+    const oldFetch = globalThis.fetch;
+    vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
+      if (init?.method !== "HEAD") return new Response("", { status: 404 });
+      if (String(url).includes("face_detection")) {
+        return new Response("", { status: 200, headers: { "content-type": "application/octet-stream", "content-length": "232589" } });
+      }
+      if (String(url).includes("face_recognition")) {
+        return new Response("", { status: 200, headers: { "content-type": "application/octet-stream", "content-length": "38696353" } });
+      }
+      if (String(url).includes("pose_landmarker_heavy.task")) {
+        return new Response("", { status: 404 });
+      }
+      if (String(url).includes("/clip/")) {
+        return String(url).includes("textual.int8.onnx")
+          ? new Response("", { status: 404 })
+          : new Response("", { status: 200, headers: { "content-type": "application/octet-stream", "content-length": "100" } });
+      }
+      return new Response("", { status: 404 });
+    }));
+    const system = await call("GET", "/system");
+    expect(system.status).toBe(200);
+    expect(system.data.models.pose_heavy).toMatchObject({ present: false, bytes: 0 });
+    expect(system.data.models.clip).toMatchObject({ present: false });
+    const r = await call("GET", "/system/models");
+    expect(r.status).toBe(200);
+    expect(r.data).toMatchObject({
+      missing: [
+        { key: "pose_heavy", approx_mb: 31 },
+        { key: "clip", approx_mb: 576 },
+      ],
+      missing_mb: 607,
+    });
+    vi.unstubAllGlobals();
+    globalThis.fetch = oldFetch;
+  });
+});
 
 beforeAll(async () => {
   await db.open();
@@ -207,6 +271,17 @@ describe("backup zip", () => {
     expect(JSON.parse(await (await readZipEntry(zip, idx[1])).text())).toEqual([{ id: 1 }]);
     expect(crc32(new TextEncoder().encode("123456789"))).toBe(0xcbf43926);
   });
+
+  it("calculates blob CRCs incrementally and rejects corrupt entries", async () => {
+    const bytes = new Uint8Array(2 * 1024 * 1024 + 17).map((_, i) => (i * 31) & 255);
+    expect(await crc32Blob(new Blob([bytes]))).toBe(crc32(bytes));
+
+    const z = new ZipWriter();
+    z.addStored("blobs/original/1", new Blob([bytes]), (crc32(bytes) + 1) >>> 0);
+    const zip = z.finish();
+    const [entry] = await readZipIndex(zip);
+    await expect(readZipEntry(zip, entry)).rejects.toThrow("checksum mismatch");
+  });
 });
 
 async function waitJob(id: number) {
@@ -218,6 +293,26 @@ async function waitJob(id: number) {
 }
 
 describe("backup export -> restore", () => {
+  it("keeps the existing library when a backup blob fails checksum validation", async () => {
+    const existing = photo({ original_filename: "keep.jpg" });
+    const z = new ZipWriter();
+    z.addDeflated("tables/photos.json", new TextEncoder().encode("[]"));
+    z.addStored("blobs/original/999", new Blob(["corrupt"]), 0);
+    z.addDeflated(
+      "manifest.json",
+      new TextEncoder().encode(JSON.stringify({ format: BACKUP_FORMAT, version: BACKUP_VERSION, blobs: {} })),
+    );
+    const response = await handle(
+      "POST",
+      "/backup/import?confirm=REPLACE",
+      new Headers({ "content-type": "application/zip" }),
+      z.finish(),
+    );
+    const job = await waitJob(JSON.parse(response.body as string).id);
+    expect(job.status).toBe("failed");
+    expect(db.get("photos", existing.id)).toMatchObject({ original_filename: "keep.jpg" });
+  });
+
   it("round-trips the library", async () => {
     const p = photo({ taken_at: "2024-01-01T00:00:00", notes: "keep me" });
     await blobs.put(`original/${p.id}`, new Blob([new Uint8Array([1, 2, 3])], { type: "image/jpeg" }));
@@ -244,5 +339,18 @@ describe("backup export -> restore", () => {
     expect(o!.type).toBe("image/jpeg");
     expect(await blobs.has(`fullres/${p.id}`)).toBe(false); // regenerable: not in the backup
     expect(db.count("categories")).toBe(BUILTIN_CATEGORIES.length);
+  });
+});
+
+describe("video exports", () => {
+  it("marks exports failed when frame collection cannot start", async () => {
+    const category = db.all("categories")[0];
+    const created = await call("POST", "/exports", { pose_id: category.id });
+    expect(created.status).toBe(200);
+    const exportId = created.data.export.id;
+    const job = await waitJob(created.data.job.id);
+    expect(job.status).toBe("failed");
+    expect(db.get("exports", exportId)?.status).toBe("failed");
+    expect((await call("DELETE", `/exports/${exportId}`)).status).toBe(200);
   });
 });

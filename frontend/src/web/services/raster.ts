@@ -321,11 +321,21 @@ export function warpAffineCv(src: Raster, M: number[], W: number, H: number, bor
   const sh = src.h;
   const TAB = 32;
   const SCALE = 1 << 15;
+  const AB_SCALE = 1 << 10;
+  const roundEven = (n: number) => {
+    const floor = Math.floor(n);
+    const fraction = n - floor;
+    return fraction < 0.5 ? floor : fraction > 0.5 ? floor + 1 : floor % 2 === 0 ? floor : floor + 1;
+  };
+  const xDelta = Array.from({ length: W }, (_, x) => roundEven(A11 * x * AB_SCALE));
+  const yDelta = Array.from({ length: W }, (_, x) => roundEven(A21 * x * AB_SCALE));
   for (let y = 0; y < H; y++) {
+    const xBase = roundEven((A12 * y + B1) * AB_SCALE);
+    const yBase = roundEven((A22 * y + B2) * AB_SCALE);
     for (let x = 0; x < W; x++) {
-      // OpenCV: X0 = saturate_cast<int>((M[1]*y + M[2]) * AB_SCALE) + adelta... equivalent to rounding to 1/32
-      const X = Math.round((A11 * x + A12 * y + B1) * TAB);
-      const Y = Math.round((A21 * x + A22 * y + B2) * TAB);
+      // Match OpenCV's separately quantized affine deltas before choosing its 1/32 interpolation table.
+      const X = (xDelta[x] + xBase + 16) >> 5;
+      const Y = (yDelta[x] + yBase + 16) >> 5;
       const x0 = X >> 5;
       const y0 = Y >> 5;
       const fx = (X & 31) / TAB;

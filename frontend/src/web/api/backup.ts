@@ -49,6 +49,15 @@ export function crc32(data: Uint8Array, crc = 0): number {
   return ~c >>> 0;
 }
 
+export async function crc32Blob(blob: Blob): Promise<number> {
+  const chunkSize = 1024 * 1024;
+  let crc = 0;
+  for (let start = 0; start < blob.size; start += chunkSize) {
+    crc = crc32(new Uint8Array(await blob.slice(start, start + chunkSize).arrayBuffer()), crc);
+  }
+  return crc;
+}
+
 // ============================================================================= ZIP writer (stored + deflate, ZIP64 when needed)
 
 const U32 = 0xffffffff;
@@ -282,14 +291,21 @@ export async function readZipIndex(file: Blob): Promise<ZipEntry[]> {
 }
 
 /** The (uncompressed) contents of an entry. Stored entries are a slice of the file (no copy). */
-export async function readZipEntry(file: Blob, e: ZipEntry, type = ""): Promise<Blob> {
+export async function readZipEntry(file: Blob, e: ZipEntry, type = "", verifyChecksum = true): Promise<Blob> {
   const h = await readBytes(file, e.offset, e.offset + 30);
   const hv = new DataView(h.buffer);
   if (hv.getUint32(0, true) !== 0x04034b50) throw new Error(`broken zip entry ${e.name}`);
   const start = e.offset + 30 + hv.getUint16(26, true) + hv.getUint16(28, true);
   const raw = file.slice(start, start + e.csize, type);
-  if (e.method === 0) return raw;
-  if (e.method === 8) return new Blob([inflateSync(new Uint8Array(await raw.arrayBuffer())) as BlobPart], { type });
+  if (e.method === 0) {
+    if (raw.size !== e.usize || (verifyChecksum && (await crc32Blob(raw)) !== e.crc)) throw new Error(`checksum mismatch in ${e.name}`);
+    return raw;
+  }
+  if (e.method === 8) {
+    const bytes = inflateSync(new Uint8Array(await raw.arrayBuffer()));
+    if (bytes.length !== e.usize || (verifyChecksum && crc32(bytes) !== e.crc)) throw new Error(`checksum mismatch in ${e.name}`);
+    return new Blob([bytes as BlobPart], { type });
+  }
   throw new Error(`unsupported compression ${e.method} in ${e.name}`);
 }
 
@@ -324,7 +340,7 @@ registerJob("backup_export", { lane: "io", title: "Back up the library" }, async
     const b = await blobs.get(k);
     done++;
     if (!b) continue;
-    const crc = crc32(new Uint8Array(await b.arrayBuffer()));
+    const crc = await crc32Blob(b);
     zip.addStored(`blobs/${k}`, b, crc);
     meta[k] = { type: b.type || "", size: b.size };
     ctx.progress(done, keys.length, `Backing up files: ${done} of ${keys.length}`);
@@ -474,6 +490,10 @@ registerJob("backup_import", { lane: "io", title: "Restore a backup" }, async (c
     }
     if (!tables.has("photos")) throw new Error("the backup has no photos table");
     const blobEntries = index.filter((e) => e.name.startsWith("blobs/") && !e.name.endsWith("/"));
+    for (const e of blobEntries) {
+      await ctx.checkCancelled();
+      await readZipEntry(file, e);
+    }
     await ctx.checkCancelled();
 
     // replace the library
@@ -523,7 +543,7 @@ registerJob("backup_import", { lane: "io", title: "Restore a backup" }, async (c
         const p = db.get("photos", Number(key.slice(9)));
         type = p?.mime ?? "";
       }
-      const b = await readZipEntry(file, e, type);
+      const b = await readZipEntry(file, e, type, false);
       batch.push([key, b]);
       batchBytes += b.size;
       done++;

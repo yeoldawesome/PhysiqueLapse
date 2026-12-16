@@ -1,8 +1,14 @@
 # PhysiqueLapse
 
-A local-only physique progress tracker. Import progress photos, date them, sort them by pose, align every photo of a pose onto a reference, then scrub or export the time-lapse next to your body measurements. A Snapchat Memories importer filters a whole export down to physique photos.
+A physique progress tracker. Import progress photos, date them, sort them by pose, align every photo of a pose onto a reference, then scrub or export the time-lapse next to your body measurements. A Snapchat Memories importer filters a whole export down to physique photos.
 
-Everything runs on this computer. The server binds to `127.0.0.1` only. The only network traffic is installing dependencies and the one-time model download.
+The desktop app runs locally on your computer and binds to `127.0.0.1` only. There is also a separate browser-only version; its library stays in that browser and does not sync to the desktop app. See [the web app guide](docs/web.md).
+
+## Web app
+
+The `webapp` branch builds a browser-only version for GitHub Pages. It can run on a phone or computer without installing Python or running a server. Photos and library data stay in that browser; use the in-app backup in **Settings** to save or move the library. Browser storage can be cleared, so keep recent backups.
+
+See [docs/web.md](docs/web.md) for deployment, browser storage, backup, and troubleshooting details.
 
 ## Download and install
 

@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { Download, Plus, Trash2, Upload } from "lucide-react";
 import { useCategories, useCategoryMutations, useSaveSettings, useSettings, useSystem } from "../api/queries";
-import type { Category, Settings as S } from "../api/types";
+import type { Category, Settings as S, SystemInfo } from "../api/types";
 import { ConfirmButton, Field, PageHeader, Spinner, Toggle } from "../components/ui";
 import { fmtBytes } from "../lib/format";
 import { IS_WEB, api, get, post } from "../api/client";
@@ -104,6 +104,17 @@ interface BackupInfo {
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const IOS = typeof navigator !== "undefined" && (/iPad|iPhone|iPod/.test(navigator.userAgent) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1));
+
+type BrowserSystemInfo = SystemInfo & { quota_mb?: number; persisted?: boolean };
+
+const WEB_MODEL_LABELS: Record<string, string> = {
+  pose_lite: "Pose (lite)",
+  pose_full: "Pose (full)",
+  pose_heavy: "Pose (heavy)",
+  face_detector: "Face detector",
+  face_recognizer: "Face recognizer",
+  clip: "Image model (CLIP)",
+};
 
 /** Poll a job until it ends; reports its progress. */
 async function waitForJob(id: number, onProgress: (j: Job) => void): Promise<Job> {
@@ -444,6 +455,7 @@ function NumberField({ label, hint, value, onChange, step = 1, min, max }: { lab
 export default function Settings() {
   const { data: settings } = useSettings();
   const { data: system } = useSystem();
+  const browserSystem = system as BrowserSystemInfo | undefined;
   const { data: cats = [] } = useCategories();
   const save = useSaveSettings();
   const { create } = useCategoryMutations();
@@ -602,6 +614,12 @@ export default function Settings() {
               <div>
                 <span className="text-muted">Photos:</span> {system.photos}
               </div>
+              <div>
+                <span className="text-muted">Site storage estimate:</span> {fmtBytes(Math.round(system.data_size_mb * 1_000_000))} used
+                {browserSystem?.quota_mb != null && browserSystem.quota_mb > 0 && (
+                  <> · {fmtBytes(Math.round(browserSystem.quota_mb * 1_000_000))} quota</>
+                )}
+              </div>
               {system.acceleration &&
                 Object.entries(system.acceleration).map(([k, v]) => (
                   <div key={k}>
@@ -610,7 +628,23 @@ export default function Settings() {
                 ))}
             </div>
             <h3 className="mb-1 mt-4 text-xs font-medium uppercase tracking-wide text-muted">Models</h3>
-            <p className="text-xs text-muted">Downloaded by the browser the first time they're needed, then kept for offline use.</p>
+            <p className="text-xs text-muted">Assets ship with the web app and load when needed. Status checks whether each asset is available; no separate download action is needed.</p>
+            <ul className="mt-2 space-y-0.5">
+              {Object.entries(system.models).map(([k, m]) => (
+                <li key={k} className="flex flex-wrap gap-x-2 text-xs">
+                  <span className={m.present ? "text-ok" : "text-warn"}>{m.present ? "●" : "○"}</span>
+                  <span className="w-32">{WEB_MODEL_LABELS[k] ?? m.name ?? k}</span>
+                  <span className="text-muted">
+                    {m.present ? "available" : "not detected"}
+                    {m.bytes > 0 ? ` · ${fmtBytes(m.bytes)}` : m.name ? ` · ${m.name}` : ""}
+                  </span>
+                </li>
+              ))}
+            </ul>
+            <p className="mt-2 text-xs text-muted">
+              Storage figures are browser estimates for this site and may include cached app/model files.{" "}
+              {browserSystem?.persisted ? "The browser has granted persistent storage." : "The browser may clear this data when space runs low; keep a backup in Settings."}
+            </p>
             <h3 className="mb-1 mt-4 text-xs font-medium uppercase tracking-wide text-muted">Versions</h3>
             <div className="flex flex-wrap gap-x-4 gap-y-0.5 text-xs text-muted">
               {Object.entries(system.versions).map(([k, v]) => (

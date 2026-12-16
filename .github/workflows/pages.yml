@@ -55,7 +55,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: frontend/public/models/clip
-          key: web-clip-${{ hashFiles('backend/scripts/build_clip_web.py', 'backend/app/services/abs_view.py', 'backend/app/services/face_view.py', 'backend/app/services/sleeves.py', 'backend/app/settings.py', 'backend/app/services/model_files.py') }}
+          key: web-clip-${{ hashFiles('.github/workflows/pages.yml', 'backend/scripts/build_clip_web.py', 'backend/app/services/abs_view.py', 'backend/app/services/face_view.py', 'backend/app/services/sleeves.py', 'backend/app/settings.py', 'backend/app/services/model_files.py') }}
 
       - uses: actions/setup-python@v5
         if: steps.clip-cache.outputs.cache-hit != 'true'
@@ -68,9 +68,9 @@ jobs:
         if: steps.clip-cache.outputs.cache-hit != 'true'
         run: |
           python -m pip install --upgrade pip
-          # CPU-only PyTorch (the CUDA wheels are ~2 GB); versions as in backend/pyproject.toml
-          python -m pip install "torch>=2.6" --index-url https://download.pytorch.org/whl/cpu
-          python -m pip install "open_clip_torch>=2.26" "onnx>=1.16" "onnxruntime>=1.18" safetensors numpy pillow
+          # Install matching CPU wheels together; PyPI's torchvision wheel can lack the required CPU ops.
+          python -m pip install "torch==2.15.0" "torchvision==0.29.2" --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install "open_clip_torch==4.2.1" "onnx>=1.16" "onnxruntime>=1.18" safetensors numpy pillow
           python backend/scripts/build_clip_web.py
 
       # ---- the app (prebuild:web copies the WebAssembly runtimes and fetches missing models)

@@ -22,6 +22,7 @@ import {
 } from "lucide-react";
 import { useDashboard } from "../api/queries";
 import { useGroupingStatus } from "../api/grouping";
+import { IS_WEB } from "../api/client";
 import { PageHeader } from "../components/ui";
 import Tutorial from "../components/onboarding/Tutorial";
 
@@ -107,7 +108,9 @@ export default function Guide() {
   const steps: Step[] = [
     {
       title: "Import your photos",
-      body: "Drop photos or a whole folder in, or point at a folder on disk, or upload your Snapchat export. Originals are copied into the app; your files are never changed.",
+      body: IS_WEB
+        ? "Choose photos from your device, or choose your Snapchat export. The selected photos are stored in this browser; your original files are never changed."
+        : "Drop photos or a whole folder in, or point at a folder on disk, or upload your Snapchat export. Originals are copied into the app; your files are never changed.",
       done: known ? (c?.photos ?? 0) > 0 : null,
       to: "/import",
       action: "Import",
@@ -184,7 +187,9 @@ export default function Guide() {
             </p>
             <div className="flex flex-wrap items-center gap-2 text-xs text-muted">
               <Lock size={13} className="text-ok" />
-              Everything runs on this computer. Photos never leave it, there are no accounts, and the app only talks to itself (127.0.0.1).
+              {IS_WEB
+                ? "Photos and library data stay in this browser. There are no accounts; use Settings to save a backup."
+                : "Everything runs on this computer. Photos never leave it, there are no accounts, and the app only talks to itself (127.0.0.1)."}
             </div>
           </div>
         </div>
@@ -211,9 +216,9 @@ export default function Guide() {
               </ul>
             </Feature>
             <Feature icon={Upload} title="Import" to="/import" action="Open Import">
-              Add photos by drag-and-drop, by folder path (with subfolders), or by uploading the zip files of a <b>Snapchat "My Data" export</b>. Dates come from the
-              photo's EXIF, its file name or the file time, and exact or near duplicates are skipped. Snapchat imports run a physique filter that keeps lifting photos
-              and drops memes and screenshots.
+              {IS_WEB
+                ? "Choose photos from your device, or choose the zip files of a Snapchat “My Data” export. Dates come from the photo's EXIF, its file name or the file time, and exact or near duplicates are skipped. Snapchat imports run a physique filter that keeps lifting photos and drops memes and screenshots."
+                : "Add photos by drag-and-drop, by folder path (with subfolders), or by uploading the zip files of a Snapchat “My Data” export. Dates come from the photo's EXIF, its file name or the file time, and exact or near duplicates are skipped. Snapchat imports run a physique filter that keeps lifting photos and drops memes and screenshots."}
             </Feature>
             <Feature icon={ListChecks} title="Review queue" to="/review" action="Open Review queue">
               Snapchat images the physique filter wasn't sure about. Accept (<Kbd>A</Kbd>) or reject (<Kbd>R</Kbd>) each one; <Kbd>U</Kbd> undoes. The score chart
@@ -273,7 +278,9 @@ export default function Guide() {
               bottom-right corner; you can keep using the app meanwhile.
             </Feature>
             <Feature icon={Lock} title="Private by design">
-              Photos, models and the database live in the app's <code>data</code> folder on this PC. Deleted photos go to its trash folder and are never re-imported.
+              {IS_WEB
+                ? "Photos and library data are stored in this browser. Use Settings to make a backup, especially before clearing browser data or switching devices."
+                : <>Photos, models and the database live in the app's <code>data</code> folder on this PC. Deleted photos go to its trash folder and are never re-imported.</>}
             </Feature>
           </div>
         </Section>

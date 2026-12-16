@@ -2,6 +2,20 @@
 
 Newest first. Each entry says what was done, what was verified, and what is next, so a new session can resume.
 
+## 2026-12-16 — Browser/Desktop parity checked against the real library
+- Updated web onboarding, empty states, People, and System settings to describe browser-local storage, deletion, model availability, and storage estimates accurately.
+- Web model status now probes shipped model assets and detects missing assets/HTML fallbacks instead of reporting every model present. Browser date parsing now rejects trailing garbage and accepts timezone-suffixed ISO datetimes like the desktop API.
+- Tested a read-only copy of the active desktop library: 1,226 photos restored through the web backup flow; dashboard, photo, thumbnail, landmark, and import routes passed; 9 representative original/thumbnail/aligned images decoded.
+- Generated temporary parity fixtures from all 1,226 photos (1,221 detected poses): browser feature, classification, grouping, alignment, and measurement comparisons passed. The old `assign_new` test's 80% same-original-group heuristic failed at 78%, but the desktop algorithm produced the same 156/200 result; replaced that heuristic with exact desktop category/confidence comparisons (8/8 parity tests pass).
+- Browser limitations confirmed from the implementation: it cannot read arbitrary desktop folder paths, so use the file/folder picker; iOS Safari has no folder picker. Browser storage and background processing also remain subject to device/browser limits. Temporary data/fixtures were kept out of the worktree and cleaned.
+
+## 2026-12-16 — Web app continuation: metrics, backups, exports and browser build
+- Web CSV import now uses the shared API client, so multipart uploads work through the browser's in-page API bridge; added web API tests for body-metric CRUD and CSV preview/import.
+- Backup restore verifies ZIP checksums before replacing the library; backup blob CRCs are calculated in chunks. Video export errors now mark the export record failed, allowing the user to retry or delete it.
+- Corrected the browser OpenCV affine warp to match OpenCV's separate fixed-point delta rounding; its pixel parity fixture now passes.
+- Added `docs/web.md` with GitHub Pages setup, browser storage and backup guidance, limitations, and troubleshooting; linked it from the README.
+- Verified: web tests (93 passed, 11 skipped), frontend typecheck, browser and desktop production builds, and a browser smoke check of Dashboard → Stats → CSV import dialog. The optional real-backup fixture test remains skipped because no backup ZIP was supplied.
+
 ## 2026-11-24 — First-run tutorial and "show us your poses" before sorting
 - **Tutorial**: a 7-step walkthrough opens on first launch (empty library), ends on "Import my photos"; closing it marks it seen (`tutorial_seen` setting). Start here → **Replay tutorial**.
 - **Pose examples before sorting** (`services/onboarding.py`, `api/onboarding.py`, `pages/PoseSetup.tsx` at `/setup`): until the step is done, any import only finds joints and reads poses (`extract_landmarks` → new `pose_setup_prepare` job); nothing is classified. Physique photos = a body was found, not excluded, not marked "not me". Then per pose (all but Other) the user's own physique photos are shown, ranked by the built-in rule for that pose and then by closeness to the ones already picked; click to pick (sets the pose by hand = an example), or **skip** a pose they don't have. Left/right poses note that the other side's examples already count mirrored. Summary → **Sort my photos** runs classify (force) → align. Warns when only one pose has examples (the example matcher needs two; built-in rules sort until then).

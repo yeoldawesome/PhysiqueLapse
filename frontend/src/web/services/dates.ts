@@ -215,7 +215,7 @@ export function resolveDate(opts: {
  */
 export function parseIsoInput(raw: unknown): IsoLocal | null {
   if (typeof raw !== "string") return null;
-  const m = /^\s*(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?)?/.exec(raw);
+  const m = /^\s*(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?\s*$/.exec(raw);
   if (!m) return null;
   const [y, mo, d, hh, mi, ss] = m.slice(1).map((g) => (g === undefined ? 0 : parseInt(g, 10)));
   if (mo < 1 || mo > 12 || d < 1 || hh > 23 || mi > 59 || ss > 59) return null;

@@ -1,6 +1,7 @@
 import { Link } from "react-router";
 import { type ReactNode } from "react";
 import { Bone, Crosshair, ImageOff, Layers, Sparkles } from "lucide-react";
+import { IS_WEB } from "../api/client";
 import { useDashboard, useRunJob } from "../api/queries";
 import PoseActions from "../components/PoseActions";
 import { Empty, PageHeader, Spinner, Stat } from "../components/ui";
@@ -80,7 +81,7 @@ export default function Dashboard() {
             <Link to="/guide" className="text-accent underline">
               Start here
             </Link>{" "}
-            for a walkthrough. Everything stays on this computer.
+            for a walkthrough. {IS_WEB ? "Your library stays in this browser." : "Everything stays on this computer."}
           </Empty>
         ) : (
           <div className="grid grid-cols-2 gap-3 md:grid-cols-4 xl:grid-cols-6">

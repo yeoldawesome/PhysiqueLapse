@@ -29,6 +29,7 @@ interface Expected {
     ungrouped: number[];
     d_sample: [number, number, number][];
     d_row0: number[];
+    assign_new: Record<string, [number, number | null]>;
   };
   align: {
     canvas: [number, number];
@@ -291,13 +292,27 @@ describe.skipIf(!haveFixtures)("routes and jobs on the desktop library", () => {
   it("assign_new puts a photo back into its group", async () => {
     const { assignNew } = await import("../services/grouping");
     const sample = db.all("photos").filter((p) => p.pose_source === "group").slice(0, 200);
-    const before = new Map(sample.map((p) => [p.id, p.pose_category_id]));
     for (const p of sample) p.pose_source = "none";
     const counts = await assignNew(sample.map((p) => p.id));
-    let same = 0;
-    for (const p of sample) if (p.pose_category_id === before.get(p.id)) same++;
-    console.log(`[jobs] assign_new on ${sample.length} grouped photos: ${same} back in the same group (${counts.grouped} grouped, ${counts.ungrouped} ungrouped)`);
-    expect(same / sample.length).toBeGreaterThan(0.8);
+    let maxConfidenceDiff = 0;
+    let grouped = 0;
+    const otherId = db.first("categories", (c) => c.rule_key === "other")!.id;
+    for (const p of sample) {
+      const [categoryId, confidence] = E.grouping.assign_new[String(p.id)];
+      expect(p.pose_category_id).toBe(categoryId);
+      if (confidence === null) {
+        expect(p.pose_confidence).toBeNull();
+      } else {
+        expect(p.pose_confidence).not.toBeNull();
+        maxConfidenceDiff = Math.max(maxConfidenceDiff, Math.abs(p.pose_confidence! - confidence));
+      }
+      if (categoryId !== otherId) grouped++;
+    }
+    console.log(
+      `[jobs] assign_new on ${sample.length} real photos: exact desktop categories; max confidence delta ${maxConfidenceDiff} (${counts.grouped} grouped, ${counts.ungrouped} ungrouped)`,
+    );
+    expect(counts.grouped).toBe(grouped);
+    expect(maxConfidenceDiff).toBeLessThanOrEqual(1e-12);
   });
 
   it("group_poses (apply) rebuilds the same 12 groups", async () => {

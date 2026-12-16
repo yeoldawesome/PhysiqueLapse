@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { Link, useSearchParams } from "react-router";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Check, CheckSquare, ScanFace, Square, Trash2, UserCheck, UserX, Undo2 } from "lucide-react";
-import { get, post } from "../api/client";
+import { get, post, IS_WEB } from "../api/client";
 import type { Job } from "../api/types";
 import { ConfirmButton, Empty, PageHeader, Spinner } from "../components/ui";
 import { fmtDate } from "../lib/format";
@@ -110,7 +110,11 @@ export default function People() {
   const remove = useMutation({
     mutationFn: (ids: number[]) => post<{ updated: number }>("/photos/bulk", { ids, delete: true }),
     onSuccess: (r) => {
-      toast.info(`${r.updated} photo${r.updated === 1 ? "" : "s"} deleted (moved to the app's trash folder)`);
+      toast.info(
+        IS_WEB
+          ? `${r.updated} photo${r.updated === 1 ? "" : "s"} deleted from this browser's library`
+          : `${r.updated} photo${r.updated === 1 ? "" : "s"} deleted (moved to the app's trash folder)`,
+      );
       setSel(new Set());
       refresh();
     },
@@ -169,7 +173,7 @@ export default function People() {
         )}
         {sm.models > 0 && scanned === 0 && (
           <Empty title="Scan your photos first">
-            Press <b>Scan {sm.unscanned} photos</b> above. It finds the face in each photo (about a minute per few hundred photos, all on this computer).
+            Press <b>Scan {sm.unscanned} photos</b> above. It finds the face in each photo (about a minute per few hundred photos, all {IS_WEB ? "in this browser" : "on this computer"}).
           </Empty>
         )}
 
@@ -295,7 +299,9 @@ export default function People() {
               </div>
             )}
             <p className="text-xs text-muted">
-              Deleted photos are removed from the library and their files moved to the app's trash folder; your original files elsewhere are never touched.
+              {IS_WEB
+                ? "Deleted photos are removed from this browser's library. The original files on your device are never touched."
+                : "Deleted photos are removed from the library and their files moved to the app's trash folder; your original files elsewhere are never touched."}
               {sm.unscanned > 0 ? ` ${sm.unscanned} photos are not scanned yet.` : ""}
             </p>
           </>

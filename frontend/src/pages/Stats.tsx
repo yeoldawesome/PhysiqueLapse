@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Download, FileUp, Plus, Trash2 } from "lucide-react";
-import { del, get, patch, post, apiUrl } from "../api/client";
+import { api, del, get, patch, post, apiUrl } from "../api/client";
 import type { Metric, MetricEntry } from "../api/types";
 import MetricChart from "../components/MetricChart";
 import PhotoMeasurements from "../components/PhotoMeasurements";
@@ -72,9 +72,7 @@ function CsvImport({ open, onClose, onDone }: { open: boolean; onClose: () => vo
     try {
       const fd = new FormData();
       fd.append("file", f);
-      const res = await fetch(apiUrl(`/metrics/import-csv?dry_run=${dry}`), { method: "POST", body: fd });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.detail ?? res.statusText);
+      const data = await api<CsvPreview>("/metrics/import-csv", { method: "POST", params: { dry_run: dry }, body: fd });
       if (dry) setPreview(data);
       else {
         toast.success(`Imported: ${data.inserted} new, ${data.updated} updated${data.error_count ? `, ${data.error_count} rows skipped` : ""}`);

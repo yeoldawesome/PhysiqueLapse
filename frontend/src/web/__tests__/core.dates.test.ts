@@ -69,6 +69,8 @@ describe("dates (port of services/dates.py)", () => {
   it("naive datetime helpers", () => {
     expect(parseIsoInput("2024-03-15T09:30")).toBe("2024-03-15T09:30:00");
     expect(parseIsoInput("2024-03-15T09:30:12.123Z")).toBe("2024-03-15T09:30:12");
+    expect(parseIsoInput("2024-03-15T09:30:12junk")).toBeNull();
+    expect(parseIsoInput("2024-03-15 09:30:12+02:00")).toBe("2024-03-15T09:30:12");
     expect(parseIsoInput("2024-03-15")).toBe("2024-03-15T00:00:00");
     expect(parseIsoInput("2024-02-30T00:00")).toBeNull();
     expect(addDaysNaive("2024-03-09T23:30:00", 1)).toBe("2024-03-10T23:30:00");
