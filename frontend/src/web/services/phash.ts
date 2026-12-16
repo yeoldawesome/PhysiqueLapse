@@ -185,10 +185,18 @@ export function hamming(a: string, b: string): number {
 }
 
 /** In-memory near-duplicate index over 64-bit perceptual hashes (images.PhashIndex). */
+interface HammingBucketIndex {
+  segments: [number, number][];
+  buckets: Map<number, number[]>[];
+}
+
 export class PhashIndex {
   private ids: number[] = [];
   private hi: number[] = [];
   private lo: number[] = [];
+  private bucketIndexes = new Map<number, HammingBucketIndex>();
+  private seen: number[] = [];
+  private queryId = 0;
 
   add(photoId: number, h: string | null | undefined): void {
     if (!h) return;
@@ -196,11 +204,43 @@ export class PhashIndex {
     this.ids.push(photoId);
     this.hi.push(a);
     this.lo.push(b);
+    this.seen.push(0);
+    const index = this.ids.length - 1;
+    for (const buckets of this.bucketIndexes.values()) this.addToBucketIndex(buckets, index, a, b);
   }
 
-  /** [photo_id, distance] of the closest stored hash (first one on ties), or [null, 64]. */
-  nearest(h: string): [number | null, number] {
-    if (!this.ids.length) return [null, 64];
+  private segmentValue(hi: number, lo: number, start: number, end: number): number {
+    let value = 0;
+    for (let bit = start; bit < end; bit++) {
+      const current = bit < 32 ? (lo >>> bit) & 1 : (hi >>> (bit - 32)) & 1;
+      value |= current << (bit - start);
+    }
+    return value >>> 0;
+  }
+
+  private addToBucketIndex(index: HammingBucketIndex, photoIndex: number, hi: number, lo: number): void {
+    for (let i = 0; i < index.segments.length; i++) {
+      const [start, end] = index.segments[i];
+      const value = this.segmentValue(hi, lo, start, end);
+      let bucket = index.buckets[i].get(value);
+      if (!bucket) index.buckets[i].set(value, (bucket = []));
+      bucket.push(photoIndex);
+    }
+  }
+
+  private bucketsFor(maxDistance: number): HammingBucketIndex {
+    let index = this.bucketIndexes.get(maxDistance);
+    if (index) return index;
+    const count = maxDistance + 1;
+    const segments: [number, number][] = [];
+    for (let i = 0; i < count; i++) segments.push([Math.floor((i * 64) / count), Math.floor(((i + 1) * 64) / count)]);
+    index = { segments, buckets: segments.map(() => new Map()) };
+    for (let i = 0; i < this.ids.length; i++) this.addToBucketIndex(index, i, this.hi[i], this.lo[i]);
+    this.bucketIndexes.set(maxDistance, index);
+    return index;
+  }
+
+  private linearNearest(h: string): [number | null, number] {
     const [a, b] = split(h);
     let best = 65;
     let bi = -1;
@@ -213,6 +253,52 @@ export class PhashIndex {
       }
     }
     return [this.ids[bi], best];
+  }
+
+  /** [photo_id, distance] of the closest stored hash (first one on ties), or [null, 64]. */
+  nearest(h: string, maxDistance = 64): [number | null, number] {
+    if (!this.ids.length) return [null, 64];
+    if (maxDistance < 0) return [null, 64];
+    if (!Number.isFinite(maxDistance) || maxDistance >= 64) return this.linearNearest(h);
+    const limit = Math.floor(maxDistance);
+    if (limit === 0 || this.ids.length < 1000 || limit > 10) {
+      const nearest = this.linearNearest(h);
+      return nearest[1] <= maxDistance ? nearest : [null, 64];
+    }
+
+    const [a, b] = split(h);
+    const index = this.bucketsFor(limit);
+    const matchingBuckets: (number[] | undefined)[] = [];
+    let candidateEstimate = 0;
+    for (let i = 0; i < index.segments.length; i++) {
+      const [start, end] = index.segments[i];
+      const bucket = index.buckets[i].get(this.segmentValue(a, b, start, end));
+      matchingBuckets.push(bucket);
+      candidateEstimate += bucket?.length ?? 0;
+    }
+    if (candidateEstimate > this.ids.length / 2) return this.linearNearest(h);
+
+    this.queryId = (this.queryId + 1) >>> 0;
+    if (this.queryId === 0) {
+      this.seen.fill(0);
+      this.queryId = 1;
+    }
+    let best = 65;
+    let bi = -1;
+    const check = (bucket: number[] | undefined) => {
+      if (!bucket) return;
+      for (const i of bucket) {
+        if (this.seen[i] === this.queryId) continue;
+        this.seen[i] = this.queryId;
+        const d = popcount32((this.hi[i] ^ a) >>> 0) + popcount32((this.lo[i] ^ b) >>> 0);
+        if (d <= limit && (d < best || (d === best && i < bi))) {
+          best = d;
+          bi = i;
+        }
+      }
+    };
+    for (const bucket of matchingBuckets) check(bucket);
+    return bi < 0 ? [null, 64] : [this.ids[bi], best];
   }
 
   get size(): number {

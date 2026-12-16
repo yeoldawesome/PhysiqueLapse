@@ -486,6 +486,14 @@ registerJob("backup_import", { lane: "io", title: "Restore a backup" }, async (c
       if (!e) continue;
       const rows = JSON.parse(await (await readZipEntry(file, e)).text());
       if (!Array.isArray(rows)) throw new Error(`tables/${t}.json is not a list`);
+      for (let i = 0; i < rows.length; i++) {
+        const row = rows[i];
+        if (!row || typeof row !== "object" || Array.isArray(row)) throw new Error(`tables/${t}.json row ${i + 1} is not an object`);
+        const key = (row as Record<string, unknown>)[KEYS[t]];
+        if (KEYS[t] === "key" ? typeof key !== "string" || !key : typeof key !== "number" || !Number.isSafeInteger(key) || key <= 0) {
+          throw new Error(`tables/${t}.json row ${i + 1} has an invalid ${KEYS[t]}`);
+        }
+      }
       tables.set(t, rows);
     }
     if (!tables.has("photos")) throw new Error("the backup has no photos table");

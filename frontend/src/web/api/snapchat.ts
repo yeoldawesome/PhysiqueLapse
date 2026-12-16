@@ -11,7 +11,7 @@ import { enqueue, jobToDict, registerJob } from "../jobs";
 import { HttpError, route } from "../router";
 import { candidateOut, sessionOut } from "../schemas";
 import { loadSettings, saveSettings } from "../settings";
-import { deletePhoto, ingestFile, loadPhashIndex } from "../services/ingest";
+import { deletePhoto, ingestFile, loadIngestIndex } from "../services/ingest";
 import {
   deleteStaging,
   forgetZip,
@@ -186,7 +186,7 @@ async function apply(cand: ImportCandidateRow, decision: string) {
       fileKey: cand.file_path,
       snapchatDate: cand.source_date,
       snapchatConfidence: cand.date_source === "snapchat_metadata" ? "high" : "medium",
-      index: loadPhashIndex(),
+      index: loadIngestIndex(),
       settings: loadSettings(),
       force: true,
     });

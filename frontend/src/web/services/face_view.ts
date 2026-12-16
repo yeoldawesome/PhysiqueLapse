@@ -148,6 +148,7 @@ export async function jobDetectFaces(ctx: JobContext, params: Record<string, unk
 /** The face time-lapse (same dict as face_view.sequence). */
 export async function faceSequence(from?: string | null, to?: string | null) {
   const photos = visibleInRange("face_visible", from, to);
+  const closeupKeys = new Set(await blobs.keys("face/"));
   const first = photos[0]?.taken_at ?? null;
   const settings = loadSettings();
   const st = await statsForDates(
@@ -159,7 +160,7 @@ export async function faceSequence(from?: string | null, to?: string | null) {
   let missing = 0;
   for (let i = 0; i < photos.length; i++) {
     const p = photos[i];
-    let has = await blobs.has(faceKey(p.id));
+    let has = closeupKeys.has(faceKey(p.id));
     if (!has) {
       try {
         has = await ensureCloseup(p);

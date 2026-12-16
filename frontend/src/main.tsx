@@ -1,21 +1,22 @@
-import React from "react";
+import React, { lazy, Suspense } from "react";
 import ReactDOM from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { createBrowserRouter, RouterProvider } from "react-router";
 import "./index.css";
 import App from "./App";
-import Dashboard from "./pages/Dashboard";
-import Library from "./pages/Library";
-import Import from "./pages/Import";
-import ReviewQueue from "./pages/ReviewQueue";
-import Viewer from "./pages/Viewer";
-import Stats from "./pages/Stats";
-import Settings from "./pages/Settings";
-import Editor from "./pages/Editor";
-import People from "./pages/People";
-import Guide from "./pages/Guide";
-import PoseSetup from "./pages/PoseSetup";
-import Grouping from "./pages/Grouping";
+
+const Dashboard = lazy(() => import("./pages/Dashboard"));
+const Library = lazy(() => import("./pages/Library"));
+const Import = lazy(() => import("./pages/Import"));
+const ReviewQueue = lazy(() => import("./pages/ReviewQueue"));
+const Viewer = lazy(() => import("./pages/Viewer"));
+const Stats = lazy(() => import("./pages/Stats"));
+const Settings = lazy(() => import("./pages/Settings"));
+const Editor = lazy(() => import("./pages/Editor"));
+const People = lazy(() => import("./pages/People"));
+const Guide = lazy(() => import("./pages/Guide"));
+const PoseSetup = lazy(() => import("./pages/PoseSetup"));
+const Grouping = lazy(() => import("./pages/Grouping"));
 
 const queryClient = new QueryClient({
   defaultOptions: {
@@ -51,7 +52,9 @@ function render() {
   ReactDOM.createRoot(document.getElementById("root")!).render(
     <React.StrictMode>
       <QueryClientProvider client={queryClient}>
-        <RouterProvider router={router} />
+        <Suspense fallback={<div className="grid h-full place-items-center text-sm text-muted" role="status">Loading page...</div>}>
+          <RouterProvider router={router} />
+        </Suspense>
       </QueryClientProvider>
     </React.StrictMode>,
   );

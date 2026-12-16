@@ -509,12 +509,12 @@ export async function alignPhoto(photo: PhotoRow, cc: CategoryContext, opts: { k
   return a;
 }
 
-export async function needsWork(a: AlignmentRow | null | undefined, cc: CategoryContext): Promise<boolean> {
+export function needsWork(a: AlignmentRow | null | undefined, cc: CategoryContext, hasAlignedBlob: boolean): boolean {
   if (!a || a.stale || !a.has_output) return true;
   if (a.reference_photo_id !== cc.reference.id) return true;
   if (a.pose_category_id !== cc.cat.id) return true;
   if (a.canvas_w !== cc.settings.canvas_w || a.canvas_h !== cc.settings.canvas_h) return true;
-  return !(await blobs.has(`aligned/${a.photo_id}`));
+  return !hasAlignedBlob;
 }
 
 /** SQL "ORDER BY taken_at" (NULLs first), then id. */
@@ -540,6 +540,7 @@ registerJob("align_photos", { lane: "cv", title: "Align photos" }, async (ctx, p
   } else if (cid) catIds = [Number(cid)];
   else catIds = db.all("categories").sort((a, b) => a.sort_order - b.sort_order || a.id - b.id).map((c) => c.id);
   const plans: [number, number[]][] = [];
+  const alignedKeys = force || idSet ? new Set<string>() : new Set(await blobs.keys("aligned/"));
   for (const cId of catIds) {
     const cat = db.get("categories", cId);
     if (!cat) continue;
@@ -553,7 +554,9 @@ registerJob("align_photos", { lane: "cv", title: "Align photos" }, async (ctx, p
     }
     const members = db.where("photos", (p) => p.pose_category_id === cId && (!idSet || idSet.has(p.id))).sort(byTakenAtNullsFirst);
     const todo: number[] = [];
-    for (const p of members) if (force || idSet || (await needsWork(db.get("alignments", p.id), cc))) todo.push(p.id);
+    for (const p of members) {
+      if (force || idSet || needsWork(db.get("alignments", p.id), cc, alignedKeys.has(`aligned/${p.id}`))) todo.push(p.id);
+    }
     if (todo.length) plans.push([cId, todo]);
     await ctx.checkCancelled();
   }

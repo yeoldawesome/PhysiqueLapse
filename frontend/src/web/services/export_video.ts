@@ -235,6 +235,7 @@ export function outputFps(fmt: string, fps: number, frameRate: number | null | u
 /** Aligned photos of a pose in range; (usable, skipped). */
 export async function collectFrames(poseId: number, from: string | null, to: string | null, maxPoseDiffPct: number | null): Promise<[PhotoRow[], number]> {
   const photos = sequencePhotos(poseId, from, to);
+  const alignedKeys = new Set(await blobs.keys("aligned/"));
   let torsoCanvas: number | null = null;
   if (maxPoseDiffPct !== null) {
     try {
@@ -249,7 +250,7 @@ export async function collectFrames(poseId: number, from: string | null, to: str
   let skipped = 0;
   for (const p of photos) {
     const a = db.get("alignments", p.id);
-    if (!a || !a.has_output || a.pose_category_id !== poseId || !(await blobs.has(`aligned/${p.id}`))) {
+    if (!a || !a.has_output || a.pose_category_id !== poseId || !alignedKeys.has(`aligned/${p.id}`)) {
       skipped++;
       continue;
     }
@@ -263,22 +264,56 @@ export async function collectFrames(poseId: number, from: string | null, to: str
 }
 
 /** Nearest entry of each chosen metric within the stats window (the desktop's stats_at, values only). */
-export function statsFor(p: PhotoRow, metricIds: number[], window: number): CaptionStat[] | null {
-  if (!metricIds.length || !p.taken_at) return null;
-  const target = isoDate(p.taken_at);
-  const metrics = db.where("metrics", (m) => metricIds.includes(m.id)).sort((a, b) => a.sort_order - b.sort_order || a.id - b.id);
-  const out: CaptionStat[] = [];
-  for (const m of metrics) {
-    let best: { key: [number, number]; value: number } | null = null;
-    for (const e of db.where("metric_entries", (r) => r.metric_id === m.id)) {
-      const off = dayNumber(target, e.date);
-      if (Math.abs(off) > window) continue;
-      const key: [number, number] = [Math.abs(off), off <= 0 ? 0 : 1];
-      if (!best || key[0] < best.key[0] || (key[0] === best.key[0] && key[1] < best.key[1])) best = { key, value: e.value };
-    }
-    if (best) out.push({ name: m.name, unit: m.unit, decimals: m.decimals, value: best.value });
+function createStatsLookup(metricIds: number[], window: number): (p: PhotoRow) => CaptionStat[] | null {
+  const selected = new Set(metricIds);
+  const metrics = db.where("metrics", (m) => selected.has(m.id)).sort((a, b) => a.sort_order - b.sort_order || a.id - b.id);
+  if (!metrics.length) return () => null;
+  const valuesByMetric = new Map(metrics.map((metric) => [metric.id, new Map<string, number>()]));
+  for (const entry of db.all("metric_entries")) {
+    const values = valuesByMetric.get(entry.metric_id);
+    if (values && !values.has(entry.date)) values.set(entry.date, entry.value);
   }
-  return out;
+  const histories = metrics.map((metric) => {
+    const values = valuesByMetric.get(metric.id)!;
+    return { metric, values, dates: [...values.keys()].sort() };
+  });
+  return (p) => {
+    if (!p.taken_at) return null;
+    const target = isoDate(p.taken_at);
+    const out: CaptionStat[] = [];
+    for (const { metric, values, dates } of histories) {
+      let low = 0;
+      let high = dates.length;
+      while (low < high) {
+        const mid = (low + high) >>> 1;
+        if (dates[mid] < target) low = mid + 1;
+        else high = mid;
+      }
+      let bestDate: string | null = null;
+      let bestOffset = 0;
+      let bestPreference = 2;
+      for (const date of [dates[low - 1], dates[low]]) {
+        if (!date) continue;
+        const offset = dayNumber(target, date);
+        const distance = Math.abs(offset);
+        const preference = offset <= 0 ? 0 : 1;
+        if (distance <= window && (bestDate === null || distance < Math.abs(bestOffset) || (distance === Math.abs(bestOffset) && preference < bestPreference))) {
+          bestDate = date;
+          bestOffset = offset;
+          bestPreference = preference;
+        }
+      }
+      if (bestDate !== null) {
+        const value = values.get(bestDate);
+        if (value !== undefined) out.push({ name: metric.name, unit: metric.unit, decimals: metric.decimals, value });
+      }
+    }
+    return out;
+  };
+}
+
+export function statsFor(p: PhotoRow, metricIds: number[], window: number): CaptionStat[] | null {
+  return createStatsLookup(metricIds, window)(p);
 }
 
 // ----------------------------------------------------------------------------- encoders
@@ -562,6 +597,7 @@ async function runExport(ctx: JobContext, params: Record<string, unknown>) {
   const title = (cap.title ?? "").trim();
   const bar = !!prm.progress_bar;
   const metricIds = (cap.metrics ?? []).map(Number);
+  const statsForPhoto = createStatsLookup(metricIds, settings.stats_window_days);
 
   // 1. render every photo (composed + caption) to a high-quality JPEG
   ctx.progress(0, photos.length, "Rendering frames");
@@ -574,7 +610,7 @@ async function runExport(ctx: JobContext, params: Record<string, unknown>) {
     const bmp = await decode(src);
     const img = compose(bmp, W, H, fit, bg);
     bmp.close();
-    let lines = captionLines(p.taken_at, first, cap, statsFor(p, metricIds, settings.stats_window_days));
+    let lines = captionLines(p.taken_at, first, cap, statsForPhoto(p));
     if (title) lines = [title, ...lines];
     drawCaption(img, lines, cap.position ?? "bottom", Number(cap.size ?? 1.0));
     if (bar) drawProgress(img, (i - 1) / Math.max(1, photos.length - 1));

@@ -57,4 +57,39 @@ describe("phash (port of imagehash.phash)", () => {
     expect(idx.nearest("0000000000000000")).toEqual([2, 4]);
     expect(idx.nearest("00000000000000ff")).toEqual([1, 0]);
   });
+
+  it("finds the same nearest match within the configured Hamming radius", () => {
+    let state = 0x12345678;
+    const randomHash = () => {
+      let hash = "";
+      for (let i = 0; i < 16; i++) {
+        state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+        hash += (state >>> 28).toString(16);
+      }
+      return hash;
+    };
+    const values = Array.from({ length: 3000 }, randomHash);
+    const index = new PhashIndex();
+    values.forEach((value, i) => index.add(i + 1, value));
+
+    for (let i = 0; i < 80; i++) {
+      const query = randomHash();
+      let bestId: number | null = null;
+      let bestDistance = 65;
+      for (let j = 0; j < values.length; j++) {
+        const distance = hamming(query, values[j]);
+        if (distance < bestDistance) {
+          bestId = j + 1;
+          bestDistance = distance;
+        }
+      }
+      const expected: [number | null, number] = bestDistance <= 6 ? [bestId, bestDistance] : [null, 64];
+      expect(index.nearest(query, 6)).toEqual(expected);
+    }
+
+    const newHash = randomHash();
+    index.add(3001, newHash);
+    index.add(3002, newHash);
+    expect(index.nearest(newHash, 6)).toEqual([3001, 0]);
+  });
 });

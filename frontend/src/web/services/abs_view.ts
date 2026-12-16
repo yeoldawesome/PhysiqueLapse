@@ -174,6 +174,7 @@ export function visibleInRange(flag: "abs_visible" | "face_visible", from?: stri
 /** The abs time-lapse (same dict as abs_view.sequence). */
 export async function absSequence(from?: string | null, to?: string | null) {
   const photos = visibleInRange("abs_visible", from, to);
+  const closeupKeys = new Set(await blobs.keys("abs/"));
   const first = photos[0]?.taken_at ?? null;
   const settings = loadSettings();
   const st = await statsForDates(
@@ -185,7 +186,7 @@ export async function absSequence(from?: string | null, to?: string | null) {
   let missing = 0;
   for (let i = 0; i < photos.length; i++) {
     const p = photos[i];
-    let has = await blobs.has(absKey(p.id));
+    let has = closeupKeys.has(absKey(p.id));
     if (!has) {
       try {
         has = await ensureCloseup(p);

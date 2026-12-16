@@ -275,6 +275,7 @@ describe("Snapchat zips", () => {
     await extractZip(new ZipReader(new Blob([outer as BlobPart])), 99, counts, existing);
     const keys = (await blobs.keys("staging/99/")).sort();
     expect(keys).toEqual(["staging/99/json/memories_history.json", "staging/99/memories/2024-03-15_a-main.jpg", "staging/99/memories/2024-03-16_n-main.jpg"]);
+    expect(await blobs.sizes("staging/99/")).toEqual(new Map(keys.map((key) => [key, key.includes("a-main") ? 201 : key.includes("n-main") ? 203 : 19])));
     expect(counts).toMatchObject({ photos_extracted: 2, metadata_files: 1, videos_skipped: 1, overlays_skipped: 2 });
     const b = await blobs.get("staging/99/memories/2024-03-16_n-main.jpg");
     expect(new Uint8Array(await b!.arrayBuffer())).toEqual(jpg(3));

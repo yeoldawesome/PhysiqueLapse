@@ -43,18 +43,28 @@ export interface IngestOptions {
   force?: boolean;
   /** File modification time in ms (File.lastModified). */
   mtimeMs?: number | null;
-  /** Near-duplicate index (load once per batch with loadPhashIndex()). */
-  index?: PhashIndex;
+  /** Lookup indexes loaded once per import batch. */
+  index?: IngestIndex;
   settings?: AppSettings;
 }
 
 /** Every derived blob of a photo (deleted with it). */
 export const PHOTO_BLOB_PREFIXES = ["original", "thumb", "preview", "aligned", "mask", "abs", "face", "person_face", "fullres"];
 
-export function loadPhashIndex(): PhashIndex {
-  const idx = new PhashIndex();
-  for (const p of db.all("photos")) idx.add(p.id, p.phash);
-  return idx;
+export interface IngestIndex {
+  phash: PhashIndex;
+  photosBySha: Map<string, PhotoRow>;
+  candidatesBySha: Map<string, ImportCandidateRow>;
+}
+
+export function loadIngestIndex(): IngestIndex {
+  const index: IngestIndex = { phash: new PhashIndex(), photosBySha: new Map(), candidatesBySha: new Map() };
+  for (const p of db.all("photos")) {
+    index.phash.add(p.id, p.phash);
+    if (!index.photosBySha.has(p.sha256)) index.photosBySha.set(p.sha256, p);
+  }
+  for (const c of db.all("candidates")) if (!index.candidatesBySha.has(c.sha256)) index.candidatesBySha.set(c.sha256, c);
+  return index;
 }
 
 /** A photo row with the desktop model's defaults. */
@@ -171,7 +181,7 @@ export async function ingestFile(file: Blob, opts: IngestOptions): Promise<Inges
   if (isVideoName(displayName)) return { status: "video", message: "video skipped" };
   if (!isImageName(displayName)) return { status: "other", message: `unsupported extension ${ext ? "." + ext : "(none)"}` };
   const settings = opts.settings ?? loadSettings();
-  const index = opts.index ?? loadPhashIndex();
+  const index = opts.index ?? loadIngestIndex();
   const base = { path: opts.fileKey ?? "", displayName, sessionId: opts.sessionId ?? null };
 
   let buf: ArrayBuffer;
@@ -183,10 +193,11 @@ export async function ingestFile(file: Blob, opts: IngestOptions): Promise<Inges
     return { status: "error", message: `cannot read: ${(e as Error).message}` };
   }
 
-  const existing = db.first("photos", (p) => p.sha256 === sha);
-  let cand = candidateFor(sha);
+  const existing = index.photosBySha.get(sha);
+  let cand = index.candidatesBySha.get(sha);
   if (existing) {
     const c = upsertCandidate(cand, { ...base, sha }, { decision: "duplicate", duplicate_of_photo_id: existing.id, photo_id: existing.id });
+    index.candidatesBySha.set(sha, c);
     return { status: "duplicate", duplicate_of: existing.id, candidate_id: c.id, message: "exact duplicate" };
   }
 
@@ -210,6 +221,7 @@ export async function ingestFile(file: Blob, opts: IngestOptions): Promise<Inges
     const why = `${(e as Error)?.name ?? "Error"}: ${(e as Error)?.message ?? e}`;
     const msg = heic ? `unreadable image: this browser can't decode HEIC (${why}); use Safari, or export as JPEG` : `unreadable image: ${why}`;
     const c = upsertCandidate(cand, { ...base, sha }, { decision: "error", error: msg.slice(0, 300) });
+    index.candidatesBySha.set(sha, c);
     return { status: "error", candidate_id: c.id, message: msg };
   }
 
@@ -222,13 +234,14 @@ export async function ingestFile(file: Blob, opts: IngestOptions): Promise<Inges
     }
 
     if (ph && !opts.force && settings.skip_near_duplicates) {
-      const [nearId, dist] = index.nearest(ph);
+      const [nearId, dist] = index.phash.nearest(ph, settings.phash_threshold);
       if (nearId !== null && dist <= settings.phash_threshold) {
         const c = upsertCandidate(
           cand,
           { ...base, sha },
           { decision: "duplicate", duplicate_of_photo_id: nearId, phash: ph, media_type: "image", error: `near-duplicate (distance ${dist})` },
         );
+        index.candidatesBySha.set(sha, c);
         return { status: "near_duplicate", duplicate_of: nearId, candidate_id: c.id, message: `near-duplicate (d=${dist})` };
       }
     }
@@ -286,14 +299,17 @@ export async function ingestFile(file: Blob, opts: IngestOptions): Promise<Inges
           error: null,
         },
       );
-      index.add(pid, ph);
+      index.photosBySha.set(sha, photo);
+      index.candidatesBySha.set(sha, c);
+      index.phash.add(pid, ph);
       return { status: "accepted", photo_id: pid, candidate_id: c.id, message: "" };
     } catch (e) {
       console.error("ingest failed for", displayName, e);
       db.delete("photos", pid);
       await blobs.deleteMany([`original/${pid}`, `thumb/${pid}`, `preview/${pid}`]).catch(() => undefined);
       const err = e as Error;
-      const c = upsertCandidate(candidateFor(sha), { ...base, sha }, { decision: "error", error: `${err?.name ?? "Error"}: ${err?.message ?? e}`.slice(0, 300) });
+      const c = upsertCandidate(index.candidatesBySha.get(sha), { ...base, sha }, { decision: "error", error: `${err?.name ?? "Error"}: ${err?.message ?? e}`.slice(0, 300) });
+      index.candidatesBySha.set(sha, c);
       return { status: "error", candidate_id: c.id, message: String(err?.message ?? e) };
     }
   } finally {
@@ -410,7 +426,7 @@ export async function runIngestSession(ctx: JobContext, sessionId: number, files
   const sess = db.get("import_sessions", sessionId);
   if (!sess) throw new Error(`import session ${sessionId} not found`);
   const settings = loadSettings();
-  const index = loadPhashIndex();
+  const index = loadIngestIndex();
   const counts: Record<string, number> = { ...(sess.counts ?? {}) };
   counts.files = files.length;
   sess.status = "running";

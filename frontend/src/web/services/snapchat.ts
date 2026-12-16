@@ -17,7 +17,7 @@ import { hasJob, JobCancelled, runInline, type JobContext } from "../jobs";
 import { DEFAULT_NEGATIVE_PROMPTS, DEFAULT_POSITIVE_PROMPTS, loadSettings, type AppSettings } from "../settings";
 import { positiveProbability, PromptsUnavailable } from "./clip";
 import { utcToLocal } from "./dates";
-import { ingestFile, loadPhashIndex } from "./ingest";
+import { ingestFile, loadIngestIndex, processingChain } from "./ingest";
 import * as PF from "./physique_filter";
 import { detectPoses } from "./pose";
 import { fromImageData } from "./raster";
@@ -28,6 +28,9 @@ export const FINAL = ["accepted", "rejected", "auto_reject", "duplicate", "delet
 
 export const stagingPrefix = (sid: number) => `staging/${sid}/`;
 export const metaKey = (sid: number) => `staging/${sid}/json/memories_history.json`;
+const MOBILE_PROFILE =
+  typeof navigator !== "undefined" &&
+  (/iPhone|iPad|iPod|Android/i.test(navigator.userAgent) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1));
 
 // ----------------------------------------------------------------------------- zip handles
 
@@ -108,12 +111,30 @@ function uniqueKey(dir: string, base: string, size: number, existing: Map<string
 
 /** Sizes of the blobs already staged (resume). */
 async function stagedSizes(sid: number): Promise<Map<string, number>> {
-  const m = new Map<string, number>();
-  for (const k of await blobs.keys(stagingPrefix(sid))) {
-    const b = await blobs.get(k);
-    if (b) m.set(k, b.size);
+  return blobs.sizes(stagingPrefix(sid));
+}
+
+interface ExtractBatch {
+  entries: [string, Blob][];
+  bytes: number;
+}
+
+class ExtractStorageError extends Error {
+  constructor(error: unknown) {
+    super(`could not store extracted files: ${error instanceof Error ? error.message : String(error)}`);
+    this.name = "ExtractStorageError";
   }
-  return m;
+}
+
+async function flushExtractBatch(batch: ExtractBatch): Promise<void> {
+  if (!batch.entries.length) return;
+  try {
+    await blobs.putMany(batch.entries);
+  } catch (error) {
+    throw new ExtractStorageError(error);
+  }
+  batch.entries = [];
+  batch.bytes = 0;
 }
 
 export async function extractZip(
@@ -124,7 +145,10 @@ export async function extractZip(
   depth = 0,
   ctx?: JobContext,
   onFile?: () => void,
+  batch?: ExtractBatch,
 ): Promise<void> {
+  const writes = batch ?? { entries: [], bytes: 0 };
+  const ownsBatch = batch === undefined;
   for (const info of await zip.entries()) {
     if (info.isDir) continue;
     if (ctx) await ctx.checkCancelled();
@@ -139,9 +163,9 @@ export async function extractZip(
       if (depth >= 2) continue;
       try {
         const inner = new ZipReader(new Blob([(await zip.read(info)) as BlobPart]));
-        await extractZip(inner, sid, counts, existing, depth + 1, ctx, onFile);
+        await extractZip(inner, sid, counts, existing, depth + 1, ctx, onFile, writes);
       } catch (e) {
-        if (e instanceof JobCancelled) throw e;
+        if (e instanceof JobCancelled || e instanceof ExtractStorageError) throw e;
         bump(counts, "errors");
       }
       continue;
@@ -153,15 +177,19 @@ export async function extractZip(
       bump(counts, "already_extracted");
       continue;
     }
-    await copyEntry(zip, info, key);
+    const file = await readEntry(zip, info);
+    writes.entries.push([key, file]);
+    writes.bytes += file.size;
     existing.set(key, info.size);
     bump(counts, kind === "image" ? "photos_extracted" : "metadata_files");
     bump(counts, "bytes", info.size);
     onFile?.();
+    if (writes.entries.length >= (MOBILE_PROFILE ? 8 : 25) || writes.bytes > (MOBILE_PROFILE ? 8e6 : 32e6)) await flushExtractBatch(writes);
   }
+  if (ownsBatch) await flushExtractBatch(writes);
 }
 
-async function copyEntry(zip: ZipReader, info: ZipEntry, key: string): Promise<void> {
+async function readEntry(zip: ZipReader, info: ZipEntry): Promise<Blob> {
   const data = await zip.read(info);
   let lastModified: number | undefined;
   try {
@@ -169,8 +197,7 @@ async function copyEntry(zip: ZipReader, info: ZipEntry, key: string): Promise<v
   } catch {
     lastModified = undefined;
   }
-  const file = typeof File !== "undefined" ? new File([data as BlobPart], baseName(info.name), { lastModified }) : new Blob([data as BlobPart]);
-  await blobs.put(key, file);
+  return typeof File !== "undefined" ? new File([data as BlobPart], baseName(info.name), { lastModified }) : new Blob([data as BlobPart]);
 }
 
 // ----------------------------------------------------------------------------- metadata / dates
@@ -357,63 +384,76 @@ export async function runImport(ctx: JobContext, sid: number, deferCompletion = 
   db.put("import_sessions", sess);
 
   // phase 1: one candidate per image (hash once; resumable)
-  const known = new Set(db.where("candidates", (c) => c.session_id === sid).map((c) => c.file_path));
+  const sessionCandidates = db.where("candidates", (c) => c.session_id === sid);
+  const known = new Set(sessionCandidates.map((c) => c.file_path));
+  const candidatesBySha = new Map<string, ImportCandidateRow>();
+  for (const c of db.all("candidates")) if (!candidatesBySha.has(c.sha256)) candidatesBySha.set(c.sha256, c);
   const imgs = files.filter((f) => f.kind === "image");
   ctx.progress(0, imgs.length, "Hashing files");
-  for (let i = 0; i < imgs.length; i++) {
-    await ctx.checkCancelled();
-    const f = imgs[i];
-    if (!known.has(f.key)) {
-      const blob = await blobs.get(f.key);
-      if (blob) {
-        const sha = await sha256Hex(blob);
-        let cand = db.first("candidates", (c) => c.sha256 === sha);
-        const m = matched.get(f.key);
-        const local = m ? utcToLocal(m[0], settings.timezone) : null;
-        const conf = m ? m[1] : "low";
-        if (!cand) {
-          db.insert("candidates", {
-            session_id: sid,
-            file_path: f.key,
-            file_name: f.name,
-            sha256: sha,
-            phash: null,
-            source_date: local,
-            date_source: conf === "high" ? "snapchat_metadata" : "filename",
-            media_type: "image",
-            clip_score: null,
-            pose_score: null,
-            score: null,
-            decision: "pending",
-            decided_by: "auto",
-            prev_decision: null,
-            photo_id: null,
-            duplicate_of_photo_id: null,
-            error: null,
-            created_at: now(),
-            decided_at: null,
-          });
-        } else if (!FINAL.includes(cand.decision)) {
-          cand.session_id = sid;
-          cand.file_path = f.key;
-          cand.source_date = cand.source_date ?? local;
-          db.put("candidates", cand);
-        }
+  const hashBatchSize = 2;
+  for (let start = 0; start < imgs.length; start += hashBatchSize) {
+    const batch = imgs.slice(start, start + hashBatchSize);
+    const hashed = await Promise.all(
+      batch.map(async (f) => {
+        await ctx.checkCancelled();
+        if (known.has(f.key)) return null;
+        const blob = await blobs.get(f.key);
+        return blob ? { file: f, sha: await sha256Hex(blob) } : null;
+      }),
+    );
+    for (const item of hashed) {
+      if (!item) continue;
+      const { file: f, sha } = item;
+      const cand = candidatesBySha.get(sha);
+      const m = matched.get(f.key);
+      const local = m ? utcToLocal(m[0], settings.timezone) : null;
+      const conf = m ? m[1] : "low";
+      if (!cand) {
+        const created = db.insert("candidates", {
+          session_id: sid,
+          file_path: f.key,
+          file_name: f.name,
+          sha256: sha,
+          phash: null,
+          source_date: local,
+          date_source: conf === "high" ? "snapchat_metadata" : "filename",
+          media_type: "image",
+          clip_score: null,
+          pose_score: null,
+          score: null,
+          decision: "pending",
+          decided_by: "auto",
+          prev_decision: null,
+          photo_id: null,
+          duplicate_of_photo_id: null,
+          error: null,
+          created_at: now(),
+          decided_at: null,
+        });
+        candidatesBySha.set(sha, created);
+      } else if (!FINAL.includes(cand.decision)) {
+        cand.session_id = sid;
+        cand.file_path = f.key;
+        cand.source_date = cand.source_date ?? local;
+        db.put("candidates", cand);
       }
     }
-    if ((i + 1) % 50 === 0 || i + 1 === imgs.length) ctx.progress(i + 1, imgs.length, `Hashing files ${i + 1}/${imgs.length}`);
+    const done = start + batch.length;
+    if (done % 50 === 0 || done === imgs.length) ctx.progress(done, imgs.length, `Hashing files ${done}/${imgs.length}`);
   }
 
   // phase 2: score pending candidates in batches
   const pending = db.where("candidates", (c) => c.session_id === sid && c.decision === "pending").sort((a, b) => a.id - b.id);
   const total = pending.length;
   ctx.progress(0, total, `Scoring ${total} images (loading models)`);
-  const index = loadPhashIndex();
+  const index = loadIngestIndex();
   let accepted = 0;
+  const importedIds: number[] = [];
   const t0 = Date.now();
-  for (let i = 0; i < total; i += 32) {
+  const scoreBatchSize = MOBILE_PROFILE ? 8 : 32;
+  for (let i = 0; i < total; i += scoreBatchSize) {
     await ctx.checkCancelled();
-    const batch = pending.slice(i, i + 32);
+    const batch = pending.slice(i, i + scoreBatchSize);
     await scoreBatch(batch, settings);
     for (const c of batch) db.put("candidates", c);
     for (const c of batch) {
@@ -434,12 +474,13 @@ export async function runImport(ctx: JobContext, sid: number, deferCompletion = 
       const cand = db.get("candidates", c.id);
       if (r.status === "accepted" && cand) {
         accepted++;
+        if (r.photo_id !== undefined) importedIds.push(r.photo_id);
         cand.decision = "auto_accept";
         cand.decided_by = "auto";
         db.put("candidates", cand);
       }
     }
-    const done = Math.min(total, i + 32);
+    const done = Math.min(total, i + scoreBatchSize);
     const el = (Date.now() - t0) / 1000;
     const eta = done ? (el / done) * (total - done) : 0;
     ctx.progress(
@@ -467,7 +508,7 @@ export async function runImport(ctx: JobContext, sid: number, deferCompletion = 
   db.put("import_sessions", sess);
   await db.flush();
   const msg = `Snapchat: ${counts.accepted} imported, ${counts.review} to review, ${counts.rejected} rejected${promptNote}`;
-  return { message: msg, counts, session_id: sid };
+  return { message: msg, counts, session_id: sid, photo_ids: importedIds };
 }
 
 function markStopped(ctx: JobContext, sid: number): void {
@@ -540,18 +581,22 @@ async function unpackAll(ctx: JobContext, sid: number) {
 export async function jobSnapchatZips(ctx: JobContext, params: Record<string, unknown>) {
   const sid = Number(params.session_id);
   try {
-    const result = (await unpackAll(ctx, sid)) as Record<string, unknown> & { message: string; counts: Record<string, number> };
+    const result = (await unpackAll(ctx, sid)) as Record<string, unknown> & { message: string; counts: Record<string, number>; photo_ids: number[] };
     const opts = (db.get("import_sessions", sid)?.options ?? {}) as Record<string, unknown>;
     if (opts.auto_pipeline) {
-      const steps: [string, string, Record<string, unknown>][] = [
-        ["extract_landmarks", "Extracting pose landmarks", {}],
-        ["group_poses", "Grouping photos by pose", {}],
-        ["align_photos", "Aligning photos", { force: true }],
-      ];
-      for (const [type, msg, p] of steps) {
+      const processingIds = new Set(result.photo_ids);
+      for (const photo of db.where("photos", (p) => p.landmarks_status === "pending" || p.landmarks_status === "failed")) processingIds.add(photo.id);
+      const steps = processingIds.size ? processingChain([...processingIds].sort((a, b) => a - b), loadSettings().grouping_active) : [];
+      const titles: Record<string, string> = {
+        extract_landmarks: "Extracting pose landmarks",
+        classify_poses: "Grouping photos by pose",
+        group_poses: "Grouping photos by pose",
+        align_photos: "Aligning photos",
+      };
+      for (const { type, params: stepParams } of steps) {
         if (!hasJob(type)) continue;
-        ctx.message(msg);
-        await runInline(type, ctx, p);
+        ctx.message(titles[type] ?? type);
+        await runInline(type, ctx, stepParams);
       }
       const s = db.get("import_sessions", sid);
       if (s) {

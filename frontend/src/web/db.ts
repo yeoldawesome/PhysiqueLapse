@@ -421,7 +421,9 @@ class Database {
     m.set(k, v);
     if (!this.scheduled) {
       this.scheduled = true;
-      setTimeout(() => void this.flush(), 0);
+      setTimeout(() => {
+        void this.flush().catch((error) => console.error("IndexedDB flush failed", error));
+      }, 0);
     }
   }
 
@@ -446,6 +448,14 @@ class Database {
     })();
     try {
       await this.flushing;
+    } catch (error) {
+      for (const [t, m] of batch) {
+        let pending = this.pending.get(t);
+        if (!pending) this.pending.set(t, (pending = new Map()));
+        for (const [k, v] of m) if (!pending.has(k)) pending.set(k, v);
+      }
+      this.scheduled = false;
+      throw error;
     } finally {
       this.flushing = null;
     }
@@ -487,6 +497,12 @@ export const blobs = {
   async put(key: string, blob: Blob): Promise<void> {
     await db.raw.put("blobs", blob, key);
   },
+  async putMany(entries: [string, Blob][]): Promise<void> {
+    if (!entries.length) return;
+    const tx = db.raw.transaction("blobs", "readwrite");
+    for (const [key, blob] of entries) void tx.store.put(blob, key);
+    await tx.done;
+  },
   async has(key: string): Promise<boolean> {
     return (await db.raw.getKey("blobs", key)) !== undefined;
   },
@@ -503,6 +519,13 @@ export const blobs = {
   async keys(prefix: string): Promise<string[]> {
     const range = IDBKeyRange.bound(prefix, prefix + "￿");
     return (await db.raw.getAllKeys("blobs", range)) as string[];
+  },
+  async sizes(prefix: string): Promise<Map<string, number>> {
+    const range = IDBKeyRange.bound(prefix, prefix + "￿");
+    const tx = db.raw.transaction("blobs", "readonly");
+    const [keys, values] = await Promise.all([tx.store.getAllKeys(range), tx.store.getAll(range)]);
+    await tx.done;
+    return new Map((keys as string[]).map((key, i) => [key, (values[i] as Blob).size]));
   },
   async deletePrefix(prefix: string): Promise<number> {
     const range = IDBKeyRange.bound(prefix, prefix + "￿");

@@ -7,7 +7,8 @@ import "../api/metrics";
 import "../api/imports";
 import "../api/backup";
 import "../api/exports";
-import { deletePhoto, newPhotoRow, processingChain } from "../services/ingest";
+import { deletePhoto, ingestFile, loadIngestIndex, newPhotoRow, processingChain } from "../services/ingest";
+import { collectFrames, statsFor } from "../services/export_video";
 import { readZipEntry, readZipIndex, ZipWriter, crc32, crc32Blob, BACKUP_FORMAT, BACKUP_VERSION } from "../api/backup";
 
 async function call<T = any>(method: string, url: string, body?: unknown): Promise<{ status: number; data: T }> {
@@ -152,6 +153,71 @@ describe("GET /photos", () => {
   });
 });
 
+describe("batch ingest indexes", () => {
+  it("recognizes an exact duplicate from the batch lookup without decoding it", async () => {
+    const blob = new Blob(["synthetic duplicate"], { type: "image/jpeg" });
+    const bytes = await blob.arrayBuffer();
+    const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
+    const sha256 = [...digest].map((b) => b.toString(16).padStart(2, "0")).join("");
+    const existing = photo({ sha256 });
+
+    const result = await ingestFile(blob, {
+      name: "duplicate.jpg",
+      source: "upload",
+      index: loadIngestIndex(),
+    });
+
+    expect(result).toMatchObject({ status: "duplicate", duplicate_of: existing.id });
+  });
+});
+
+describe("video frame collection", () => {
+  it("uses aligned blobs while skipping missing or stale outputs", async () => {
+    const category = db.first("categories", (c) => c.rule_key === "front_relaxed")!;
+    const ready = photo({ pose_category_id: category.id, taken_at: "2024-01-01T12:00:00" });
+    const absent = photo({ pose_category_id: category.id, taken_at: "2024-01-02T12:00:00" });
+    const stale = photo({ pose_category_id: category.id, taken_at: "2024-01-03T12:00:00" });
+    const alignment = (p: PhotoRow, has_output: boolean) =>
+      db.put("alignments", {
+        photo_id: p.id,
+        reference_photo_id: null,
+        pose_category_id: category.id,
+        canvas_w: 1080,
+        canvas_h: 1350,
+        scale: 1,
+        rotation_deg: 0,
+        tx: 0,
+        ty: 0,
+        method: "auto",
+        scale_basis_used: "torso",
+        flags: {},
+        residual_px: null,
+        joint_residual_px: null,
+        has_output,
+        stale: false,
+        computed_at: "2024-01-01T12:00:00",
+      });
+    alignment(ready, true);
+    alignment(absent, true);
+    alignment(stale, false);
+    await blobs.put(`aligned/${ready.id}`, new Blob(["frame"]));
+
+    const [frames, skipped] = await collectFrames(category.id, null, null, null);
+
+    expect(frames.map((p) => p.id)).toEqual([ready.id]);
+    expect(skipped).toBe(2);
+  });
+
+  it("uses the nearest metric entry, preferring the earlier date on ties", () => {
+    const metric = db.first("metrics", (m) => m.name === "Weight")!;
+    const p = photo({ taken_at: "2024-01-10T12:00:00" });
+    db.insert("metric_entries", { metric_id: metric.id, date: "2024-01-08", value: 75, note: null });
+    db.insert("metric_entries", { metric_id: metric.id, date: "2024-01-12", value: 77, note: null });
+
+    expect(statsFor(p, [metric.id], 7)).toEqual([{ name: "Weight", unit: "lb", decimals: 1, value: 75 }]);
+  });
+});
+
 describe("apply_patch", () => {
   it("manual pose: label upsert, stale alignment, reference reset", async () => {
     const [c1, c2] = db.all("categories");
@@ -293,6 +359,21 @@ async function waitJob(id: number) {
 }
 
 describe("backup export -> restore", () => {
+  it("keeps the existing library when a backup table contains malformed rows", async () => {
+    const existing = photo({ original_filename: "keep.jpg" });
+    const z = new ZipWriter();
+    z.addDeflated("tables/photos.json", new TextEncoder().encode("[null]"));
+    z.addDeflated(
+      "manifest.json",
+      new TextEncoder().encode(JSON.stringify({ format: BACKUP_FORMAT, version: BACKUP_VERSION, blobs: {} })),
+    );
+    const response = await handle("POST", "/backup/import?confirm=REPLACE", new Headers({ "content-type": "application/zip" }), z.finish());
+    const job = await waitJob(JSON.parse(response.body as string).id);
+
+    expect(job.status).toBe("failed");
+    expect(db.get("photos", existing.id)).toMatchObject({ original_filename: "keep.jpg" });
+  });
+
   it("keeps the existing library when a backup blob fails checksum validation", async () => {
     const existing = photo({ original_filename: "keep.jpg" });
     const z = new ZipWriter();
@@ -339,6 +420,24 @@ describe("backup export -> restore", () => {
     expect(o!.type).toBe("image/jpeg");
     expect(await blobs.has(`fullres/${p.id}`)).toBe(false); // regenerable: not in the backup
     expect(db.count("categories")).toBe(BUILTIN_CATEGORIES.length);
+  });
+});
+
+describe("database flush", () => {
+  it("retains a failed batch so a corrected write can be persisted", async () => {
+    await db.flush();
+    vi.useFakeTimers();
+    db.put("settings", { key: "flush-retry", value: { v: (() => undefined) as unknown } });
+    vi.useRealTimers();
+    try {
+      await expect(db.flush()).rejects.toThrow();
+
+      db.put("settings", { key: "flush-retry", value: { v: "recovered" } });
+      await db.flush();
+      expect(await db.raw.get("settings", "flush-retry")).toEqual({ key: "flush-retry", value: { v: "recovered" } });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 
