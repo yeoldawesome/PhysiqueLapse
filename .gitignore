@@ -29,3 +29,6 @@ packaging/clip-check.log
 frontend/dist-web/
 frontend/test-results/
 frontend/playwright-report/
+frontend/public/mediapipe/
+frontend/public/ort/
+frontend/public/models/
