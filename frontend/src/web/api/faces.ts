@@ -1,2 +1,15 @@
-/** Routes for this area: registered with route() from ../router at import time. (stub) */
-export {};
+/** Face group (port of api/faces.py) + the detect_faces job. */
+import { enqueue, jobToDict, registerJob } from "../jobs";
+import { route } from "../router";
+import { faceSequence, faceSummary, jobDetectFaces } from "../services/face_view";
+
+registerJob("detect_faces", { lane: "cv", title: "Find faces" }, jobDetectFaces);
+
+route("POST", "/faces/detect", (req) => {
+  const b = req.json<{ force?: boolean; ids?: number[] | null }>();
+  return jobToDict(enqueue("detect_faces", { force: !!b.force, ids: b.ids ?? null }));
+});
+
+route("GET", "/faces/sequence", (req) => faceSequence(req.str("from"), req.str("to")));
+
+route("GET", "/faces/summary", () => faceSummary());

@@ -1,10 +1,10 @@
-import { useEffect, useState } from "react";
-import { Plus, Trash2 } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import { Download, Plus, Trash2, Upload } from "lucide-react";
 import { useCategories, useCategoryMutations, useSaveSettings, useSettings, useSystem } from "../api/queries";
 import type { Category, Settings as S } from "../api/types";
 import { ConfirmButton, Field, PageHeader, Spinner, Toggle } from "../components/ui";
 import { fmtBytes } from "../lib/format";
-import { post } from "../api/client";
+import { IS_WEB, api, get, post } from "../api/client";
 import type { Job } from "../api/types";
 import { useQueryClient } from "@tanstack/react-query";
 import { toast } from "../lib/toast";
@@ -94,6 +94,165 @@ function Acceleration({ video }: { video?: string }) {
   );
 }
 
+interface BackupInfo {
+  backup: { size: number; created_at: string; url: string; filename: string } | null;
+  usage: number;
+  quota: number;
+  persisted: boolean;
+  photos: number;
+}
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+const IOS = typeof navigator !== "undefined" && (/iPad|iPhone|iPod/.test(navigator.userAgent) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1));
+
+/** Poll a job until it ends; reports its progress. */
+async function waitForJob(id: number, onProgress: (j: Job) => void): Promise<Job> {
+  for (;;) {
+    const j = await get<Job>(`/jobs/${id}`);
+    onProgress(j);
+    if (j.status !== "queued" && j.status !== "running") return j;
+    await sleep(700);
+  }
+}
+
+/** Settings → Backup & restore (web app only): the library lives in this browser, so it can be saved to a file and restored. */
+function BackupRestore() {
+  const [info, setInfo] = useState<BackupInfo | null>(null);
+  const [busy, setBusy] = useState<null | "backup" | "restore" | "prepare">(null);
+  const [status, setStatus] = useState("");
+  const [ready, setReady] = useState<{ url: string; name: string; size: number } | null>(null);
+  const fileRef = useRef<HTMLInputElement>(null);
+  const load = () => get<BackupInfo>("/backup/info").then(setInfo).catch(() => undefined);
+  useEffect(() => {
+    void load();
+  }, []);
+  useEffect(() => () => (ready ? URL.revokeObjectURL(ready.url) : undefined), [ready]);
+
+  const progress = (j: Job) => setStatus(j.total ? `${j.message} (${Math.round((j.done / j.total) * 100)}%)` : j.message);
+
+  /** Fetch the finished backup from the in-page server and offer it as a real link (iOS needs a tap on it). */
+  const prepare = async () => {
+    const { handle } = await import("../web/router");
+    const r = await handle("GET", "/backup/download");
+    if (r.status !== 200 || !(r.body instanceof Blob)) throw new Error("no backup yet");
+    const name = /filename="([^"]+)"/.exec(r.headers["content-disposition"] ?? "")?.[1] ?? "physiquelapse-backup.zip";
+    setReady({ url: URL.createObjectURL(r.body), name, size: r.body.size });
+  };
+
+  const backup = async () => {
+    setBusy("backup");
+    setReady(null);
+    try {
+      const job = await post<Job>("/backup/export");
+      const j = await waitForJob(job.id, progress);
+      if (j.status !== "done") throw new Error(j.error ?? j.message);
+      setStatus(j.message);
+      await prepare();
+      void load();
+    } catch (e) {
+      toast.error((e as Error).message);
+      setStatus("");
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const prepareLast = async () => {
+    setBusy("prepare");
+    try {
+      await prepare();
+    } catch (e) {
+      toast.error((e as Error).message);
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const restore = async (file: File) => {
+    const ok = window.confirm(
+      `Restore "${file.name}"?\n\nThis replaces everything in this browser's library (${info?.photos ?? 0} photos) with the backup. It can't be undone.`,
+    );
+    if (!ok) return;
+    setBusy("restore");
+    setReady(null);
+    try {
+      const job = await api<Job>("/backup/import", { method: "POST", body: file, params: { confirm: "REPLACE" } });
+      const j = await waitForJob(job.id, progress);
+      if (j.status !== "done") throw new Error(j.error ?? j.message);
+      toast.success(j.message);
+      setStatus(`${j.message}. Reloading…`);
+      setTimeout(() => window.location.reload(), 1500);
+    } catch (e) {
+      toast.error((e as Error).message);
+      setStatus("");
+      setBusy(null);
+    }
+  };
+
+  const used = info?.usage ?? 0;
+  const quota = info?.quota ?? 0;
+  return (
+    <section className="card p-4">
+      <h2 className="mb-1 font-medium">Backup & restore</h2>
+      <p className="mb-3 text-sm text-muted">
+        Your photos and settings are stored only in this browser. Save a backup file now and then, and use it to move the library to another
+        phone or browser. A backup made by the desktop app's export script restores here too.
+      </p>
+      <div className="flex flex-wrap items-center gap-2">
+        <button className="btn btn-primary" disabled={busy !== null} onClick={() => void backup()}>
+          {busy === "backup" ? <Spinner size={14} /> : <Download size={14} />} Make a backup
+        </button>
+        {ready ? (
+          <a className="btn" href={ready.url} download={ready.name}>
+            <Download size={14} /> Save {ready.name} ({fmtBytes(ready.size)})
+          </a>
+        ) : (
+          info?.backup && (
+            <button className="btn" disabled={busy !== null} onClick={() => void prepareLast()}>
+              {busy === "prepare" ? <Spinner size={14} /> : <Download size={14} />} Last backup ({info.backup.created_at.slice(0, 10)}, {fmtBytes(info.backup.size)})
+            </button>
+          )
+        )}
+        <button className="btn" disabled={busy !== null} onClick={() => fileRef.current?.click()}>
+          {busy === "restore" ? <Spinner size={14} /> : <Upload size={14} />} Restore from backup…
+        </button>
+        <input
+          ref={fileRef}
+          type="file"
+          accept=".zip,application/zip,application/x-zip-compressed"
+          className="hidden"
+          onChange={(e) => {
+            const f = e.target.files?.[0];
+            e.target.value = "";
+            if (f) void restore(f);
+          }}
+        />
+      </div>
+      {status && <div className="mt-2 text-xs text-muted">{status}</div>}
+      {ready && IOS && <div className="mt-1 text-xs text-muted">Tap the Save button, then choose “Download”; the file goes to Files → Downloads.</div>}
+      <div className="mt-4 text-sm">
+        <span className="text-muted">Storage used:</span> {fmtBytes(used)}
+        {quota > 0 && (
+          <>
+            {" "}
+            of {fmtBytes(quota)} available to this site
+            <div className="mt-1 h-1.5 max-w-md overflow-hidden rounded bg-border">
+              <div className="h-full bg-accent-2" style={{ width: `${Math.min(100, (used / quota) * 100)}%` }} />
+            </div>
+          </>
+        )}
+        <div className="mt-1 text-xs text-muted">
+          {info?.persisted ? "The browser has agreed to keep this data (persistent storage)." : "The browser may clear this data when space runs low."}
+        </div>
+      </div>
+      <p className="mt-3 rounded-md border border-warn/40 bg-warn/5 p-2 text-xs">
+        On iPhone and iPad, Safari can delete the data of websites you haven't opened for a while unless the app is added to the Home Screen
+        (Share → Add to Home Screen). Add it there, open it from the icon, and keep a recent backup.
+      </p>
+    </section>
+  );
+}
+
 /** Settings → Danger zone: delete every photo, after typing DELETE to confirm. */
 function DeleteAllPhotos({ count }: { count: number }) {
   const qc = useQueryClient();
@@ -121,8 +280,9 @@ function DeleteAllPhotos({ count }: { count: number }) {
         <div className="min-w-0 flex-1 text-sm">
           <div className="font-medium">Delete all photos</div>
           <div className="text-muted">
-            Removes all {count} photos from the library, with their alignments, landmarks and close-ups. Your original files elsewhere are
-            never touched; the library's copies go to the trash folder. Group names, measurements and settings are kept.
+            {IS_WEB
+              ? `Removes all ${count} photos from this browser, with their alignments, landmarks and close-ups. The photos on your phone or computer are never touched. Group names, measurements and settings are kept.`
+              : `Removes all ${count} photos from the library, with their alignments, landmarks and close-ups. Your original files elsewhere are never touched; the library's copies go to the trash folder. Group names, measurements and settings are kept.`}
           </div>
         </div>
         {!open && (
@@ -369,9 +529,11 @@ export default function Settings() {
             max={90}
             onChange={(v) => set("rotation_clamp_deg", v)}
           />
-          <Field label="Background removal" hint="needs the optional rembg extra">
-            <Toggle checked={draft.bg_removal} onChange={(v) => set("bg_removal", v)} />
-          </Field>
+          {!IS_WEB && (
+            <Field label="Background removal" hint="needs the optional rembg extra">
+              <Toggle checked={draft.bg_removal} onChange={(v) => set("bg_removal", v)} />
+            </Field>
+          )}
         </section>
 
         <section className="card grid grid-cols-2 gap-4 p-4 md:grid-cols-4">
@@ -409,7 +571,7 @@ export default function Settings() {
             </select>
           </Field>
           <NumberField label="Stats window (days)" value={draft.stats_window_days} onChange={(v) => set("stats_window_days", v)} />
-          <Field label="Timezone" hint="for Snapchat dates (stored in UTC); 'local' = this computer">
+          <Field label="Timezone" hint={`for Snapchat dates (stored in UTC); 'local' = this ${IS_WEB ? "device" : "computer"}`}>
             <input className="input" value={draft.timezone} onChange={(e) => set("timezone", e.target.value)} />
           </Field>
         </section>
@@ -428,7 +590,39 @@ export default function Settings() {
           </Field>
         </section>
 
-        {system && (
+        {IS_WEB && <BackupRestore />}
+
+        {system && IS_WEB && (
+          <section className="card p-4 text-sm">
+            <h2 className="mb-3 font-medium">System</h2>
+            <div className="grid grid-cols-1 gap-x-8 gap-y-1 md:grid-cols-2">
+              <div>
+                <span className="text-muted">Library:</span> {system.data_dir}
+              </div>
+              <div>
+                <span className="text-muted">Photos:</span> {system.photos}
+              </div>
+              {system.acceleration &&
+                Object.entries(system.acceleration).map(([k, v]) => (
+                  <div key={k}>
+                    <span className="text-muted">{k === "clip" ? "Image model" : k === "video" ? "Video export" : "Pose model"}:</span> {v}
+                  </div>
+                ))}
+            </div>
+            <h3 className="mb-1 mt-4 text-xs font-medium uppercase tracking-wide text-muted">Models</h3>
+            <p className="text-xs text-muted">Downloaded by the browser the first time they're needed, then kept for offline use.</p>
+            <h3 className="mb-1 mt-4 text-xs font-medium uppercase tracking-wide text-muted">Versions</h3>
+            <div className="flex flex-wrap gap-x-4 gap-y-0.5 text-xs text-muted">
+              {Object.entries(system.versions).map(([k, v]) => (
+                <span key={k} className="break-all">
+                  {k} {v ?? "–"}
+                </span>
+              ))}
+            </div>
+          </section>
+        )}
+
+        {system && !IS_WEB && (
           <section className="card p-4 text-sm">
             <h2 className="mb-3 font-medium">System</h2>
             <div className="grid grid-cols-1 gap-x-8 gap-y-1 md:grid-cols-2">

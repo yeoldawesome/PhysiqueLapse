@@ -27,17 +27,31 @@ export function Modal({
   }, [open, onClose]);
   if (!open) return null;
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4" onMouseDown={onClose}>
-      <div className={`card fade-in w-full ${width} max-h-[90vh] overflow-auto p-4 shadow-2xl`} onMouseDown={(e) => e.stopPropagation()}>
+    // phones: full screen (clear of the notch and home indicator); md+: centred card
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 md:p-4" onMouseDown={onClose}>
+      <div
+        className={`card fade-in flex w-full ${width} h-full flex-col overflow-hidden rounded-none border-0 pt-[env(safe-area-inset-top)] shadow-2xl md:h-auto md:max-h-[90vh] md:rounded-lg md:border md:pt-0`}
+        onMouseDown={(e) => e.stopPropagation()}
+      >
         {title && (
-          <div className="mb-3 flex items-center justify-between">
+          <div className="flex shrink-0 items-center justify-between border-b border-border px-3 py-2 md:border-0 md:px-4 md:pb-0 md:pt-4">
             <h2 className="text-base font-semibold">{title}</h2>
             <button className="btn btn-ghost btn-sm" onClick={onClose} aria-label="close">
-              <X size={16} />
+              <X size={18} />
             </button>
           </div>
         )}
-        {children}
+        {!title && (
+          // full screen on a phone: there is no backdrop to tap, so always offer a way out
+          <div className="flex shrink-0 justify-end px-2 pt-1 md:hidden">
+            <button className="btn btn-ghost btn-sm" onClick={onClose} aria-label="close">
+              <X size={18} />
+            </button>
+          </div>
+        )}
+        <div className={`min-h-0 flex-1 overflow-auto overscroll-contain p-3 pb-[max(1rem,env(safe-area-inset-bottom))] md:p-4 ${title ? "md:pt-3" : ""}`}>
+          {children}
+        </div>
       </div>
     </div>
   );
@@ -128,12 +142,12 @@ export function Empty({ title, children }: { title: string; children?: ReactNode
 
 export function PageHeader({ title, children, subtitle }: { title: string; subtitle?: ReactNode; children?: ReactNode }) {
   return (
-    <div className="sticky top-0 z-20 flex flex-wrap items-center gap-x-3 gap-y-2 border-b border-border bg-bg/90 px-3 pb-3 pt-[max(0.75rem,env(safe-area-inset-top))] backdrop-blur md:px-6">
+    <div className="sticky top-0 z-20 flex flex-wrap items-center gap-x-3 gap-y-2 border-b border-border bg-bg/90 px-3 pb-3 pt-3 backdrop-blur md:px-6">
       <div className="min-w-0">
         <h1 className="text-lg font-semibold leading-tight">{title}</h1>
         {subtitle && <div className="truncate text-xs text-muted">{subtitle}</div>}
       </div>
-      <div className="ml-auto flex flex-wrap items-center justify-end gap-2">{children}</div>
+      <div className="ml-auto flex min-w-0 max-w-full flex-wrap items-center justify-end gap-2">{children}</div>
     </div>
   );
 }

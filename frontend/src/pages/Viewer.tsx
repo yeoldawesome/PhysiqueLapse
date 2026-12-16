@@ -303,11 +303,13 @@ export default function Viewer() {
   const dragSplit = (e: React.PointerEvent) => {
     const el = stageRef.current;
     if (!el) return;
+    e.stopPropagation();
     (e.target as Element).setPointerCapture(e.pointerId);
-    const move = (ev: PointerEvent) => {
+    const move = (ev: { clientX: number }) => {
       const r = el.getBoundingClientRect();
       setSplit(Math.max(0, Math.min(1, (ev.clientX - r.left) / r.width)));
     };
+    move(e);
     const up = () => {
       window.removeEventListener("pointermove", move);
       window.removeEventListener("pointerup", up);
@@ -390,9 +392,11 @@ export default function Viewer() {
         <div className="flex min-h-0 flex-1 flex-col overflow-y-auto md:flex-row md:overflow-visible">
           <div className="flex min-h-[60%] min-w-0 flex-1 flex-col md:min-h-0">
             <div
-              className="checker flex min-h-0 flex-1 touch-pan-y items-center justify-center p-1 md:p-3"
+              className={`checker flex min-h-0 flex-1 items-center justify-center p-1 md:p-3 ${mode === "split" && cmp ? "touch-none" : "touch-pan-y"}`}
               onPointerDown={(e) => {
                 if (e.pointerType === "touch" && mode !== "split") swipe.current = { x: e.clientX, y: e.clientY };
+                // split view on a touch screen: drag anywhere on the photo to move the divider
+                if (e.pointerType === "touch" && mode === "split" && cmp) dragSplit(e);
               }}
               onPointerUp={(e) => {
                 const s = swipe.current;
@@ -448,7 +452,11 @@ export default function Viewer() {
                       className="pointer-events-none absolute inset-0 h-full w-full object-contain"
                       style={{ clipPath: `inset(0 ${100 - split * 100}% 0 0)` }}
                     />
-                    <div className="absolute inset-y-0 w-1 -translate-x-1/2 cursor-ew-resize bg-white/80" style={{ left: `${split * 100}%` }} onPointerDown={dragSplit} />
+                    <div
+                      className="absolute inset-y-0 w-1 -translate-x-1/2 cursor-ew-resize touch-none bg-white/80 before:absolute before:inset-y-0 before:-left-4 before:-right-4 before:content-['']"
+                      style={{ left: `${split * 100}%` }}
+                      onPointerDown={dragSplit}
+                    />
                     <div className="absolute left-2 top-2 rounded bg-black/60 px-1.5 py-0.5 text-xs">{fmtDate(cmp.taken_at)}</div>
                     <div className="absolute right-2 top-2 rounded bg-black/60 px-1.5 py-0.5 text-xs">{fmtDate(cur?.taken_at)}</div>
                   </>

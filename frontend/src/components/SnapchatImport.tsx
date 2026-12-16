@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { Link } from "react-router";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { FileArchive, FolderSearch, Ghost, Play, ScanSearch, Trash2, Upload, X } from "lucide-react";
-import { del, get, post, apiUrl } from "../api/client";
+import { api, del, get, post, apiUrl, IS_WEB } from "../api/client";
 import type { ImportSession, Job, SnapScan } from "../api/types";
 import { useImports } from "../api/queries";
 import FolderPicker from "./FolderPicker";
@@ -79,7 +79,9 @@ function SessionSummary({ s, onCleaned }: { s: ZipSession; onCleaned: () => void
       <div className="mb-1 flex items-center gap-2">
         <span className="font-medium">Import #{s.id}</span>
         <span className={s.status === "done" ? "text-ok" : s.status === "failed" ? "text-danger" : "text-muted"}>{s.status}</span>
-        <span className="text-xs text-muted">{s.zips.length} zip{s.zips.length === 1 ? "" : "s"}</span>
+        <span className="text-xs text-muted">
+          {s.zips.length} zip{s.zips.length === 1 ? "" : "s"}
+        </span>
         {(s.decisions.review ?? 0) > 0 && (
           <Link to="/review" className="btn btn-sm btn-primary ml-auto">
             Review {s.decisions.review}
@@ -146,7 +148,9 @@ export default function SnapchatImport() {
   const fileInput = useRef<HTMLInputElement>(null);
 
   const ensureSession = async (): Promise<number> => {
-    if (sid != null && session.data?.status === "open") return sid;
+    const st = session.data?.status;
+    // web: zips picked again for a stopped import go to that import
+    if (sid != null && (st === "open" || (IS_WEB && (st === "failed" || st === "cancelled")))) return sid;
     const s = await post<ZipSession>("/snapchat/zip-session");
     setSid(s.id);
     qc.setQueryData(["snap-zip", s.id], s);
@@ -154,10 +158,21 @@ export default function SnapchatImport() {
   };
   useEffect(() => {
     // resume an open (not yet started) session after a page reload
-    post<ZipSession>("/snapchat/zip-session").then((s) => {
+    (async () => {
+      if (IS_WEB) {
+        // web: a reload stops an import that was unpacking (the picked zips are forgotten); show it
+        // so the zips can be picked again to resume
+        const last = (await get<ZipSession[]>("/snapchat/zip-sessions"))[0];
+        if (last && last.status !== "open" && last.status !== "done" && last.zips.some((z) => !z.present && !z.extracted)) {
+          setSid(last.id);
+          qc.setQueryData(["snap-zip", last.id], last);
+          return;
+        }
+      }
+      const s = await post<ZipSession>("/snapchat/zip-session");
       setSid(s.id);
       qc.setQueryData(["snap-zip", s.id], s);
-    });
+    })();
   }, [qc]);
   const refresh = () => {
     qc.invalidateQueries({ queryKey: ["snap-zip"] });
@@ -173,9 +188,14 @@ export default function SnapchatImport() {
     for (const f of zips) {
       setUploads((u) => u.map((x) => (x.name === f.name && x.state === "waiting" ? { ...x, state: "uploading" } : x)));
       try {
-        await putFile(apiUrl(`/snapchat/zip-session/${id}/upload?name=${encodeURIComponent(f.name)}`), f, (sent) =>
-          setUploads((u) => u.map((x) => (x.name === f.name && x.state === "uploading" ? { ...x, sent } : x))),
-        );
+        if (IS_WEB) {
+          // web: the File itself goes to the in-page backend, which only keeps the handle and
+          // reads the zip lazily later (nothing is copied, so multi-GB zips are fine on a phone)
+          await api(`/snapchat/zip-session/${id}/upload`, { method: "PUT", body: f, params: { name: f.name } });
+        } else
+          await putFile(apiUrl(`/snapchat/zip-session/${id}/upload?name=${encodeURIComponent(f.name)}`), f, (sent) =>
+            setUploads((u) => u.map((x) => (x.name === f.name && x.state === "uploading" ? { ...x, sent } : x))),
+          );
         setUploads((u) => u.map((x) => (x.name === f.name && x.state === "uploading" ? { ...x, sent: f.size, state: "done" } : x)));
       } catch (e) {
         setUploads((u) => u.map((x) => (x.name === f.name && x.state === "uploading" ? { ...x, state: "error", error: (e as Error).message } : x)));
@@ -218,6 +238,8 @@ export default function SnapchatImport() {
 
   const s = session.data;
   const open = s?.status === "open";
+  // web: picked zips are remembered only while the page is open; after a reload they must be picked again
+  const repick = IS_WEB && (s?.zips ?? []).filter((z) => !z.present && !z.extracted);
   const zips = s?.zips ?? [];
   const photos = zips.reduce((a, z) => a + z.photos, 0);
   const nested = zips.reduce((a, z) => a + z.nested_zips, 0);
@@ -230,14 +252,26 @@ export default function SnapchatImport() {
         <Ghost size={16} className="text-accent" />
         <h2 className="font-medium">Upload an export</h2>
       </div>
-      <p className="mb-3 text-xs text-muted">
-        Upload your Snapchat data-download zips. PhysiqueLapse unpacks them, filters physique photos, extracts landmarks, groups poses and aligns
-        everything automatically. Uncertain Snapchat photos go to the{" "}
-        <Link to="/review" className="underline">
-          review queue
-        </Link>
-        if needed.
-      </p>
+      {IS_WEB ? (
+        <p className="mb-3 text-xs text-muted">
+          Pick your Snapchat data-download zips (on iPhone: from the Files app). They are read where they are, not copied, so keep this page open
+          while they unpack. PhysiqueLapse filters the physique photos, finds landmarks, groups poses and aligns everything; uncertain photos go to
+          the{" "}
+          <Link to="/review" className="underline">
+            review queue
+          </Link>
+          .
+        </p>
+      ) : (
+        <p className="mb-3 text-xs text-muted">
+          Upload your Snapchat data-download zips. PhysiqueLapse unpacks them, filters physique photos, extracts landmarks, groups poses and aligns
+          everything automatically. Uncertain Snapchat photos go to the{" "}
+          <Link to="/review" className="underline">
+            review queue
+          </Link>
+          if needed.
+        </p>
+      )}
 
       {open && (
         <>
@@ -257,7 +291,7 @@ export default function SnapchatImport() {
             }}
           >
             <FileArchive size={26} className="text-muted" />
-            <div className="text-sm">Drop your Snapchat .zip files here</div>
+            <div className="text-sm">{IS_WEB ? "Choose your Snapchat .zip files" : "Drop your Snapchat .zip files here"}</div>
             <button className="btn btn-sm" onClick={() => fileInput.current?.click()}>
               <Upload size={13} /> Choose zip files
             </button>
@@ -273,23 +307,39 @@ export default function SnapchatImport() {
               }}
             />
           </div>
-          <div className="mt-2 flex flex-wrap items-center gap-2">
-            <span className="text-xs text-muted">or, faster for big downloads, read them where they are:</span>
-            <input
-              className="input w-full min-w-0 flex-1 font-mono text-xs md:min-w-[260px]"
-              placeholder="C:\Users\you\Downloads  (folder with the zips, or one .zip)"
-              value={path}
-              onChange={(e) => setPath(e.target.value)}
-              onKeyDown={(e) => e.key === "Enter" && addPath()}
-            />
-            <button className="btn btn-sm" onClick={() => setPicker(true)}>
-              <FolderSearch size={13} /> Browse
-            </button>
-            <button className="btn btn-sm" disabled={!path.trim() || busy} onClick={() => addPath()}>
-              Add
-            </button>
-          </div>
+          {!IS_WEB && (
+            <div className="mt-2 flex flex-wrap items-center gap-2">
+              <span className="text-xs text-muted">or, faster for big downloads, read them where they are:</span>
+              <input
+                className="input w-full min-w-0 flex-1 font-mono text-xs md:min-w-[260px]"
+                placeholder="C:\Users\you\Downloads  (folder with the zips, or one .zip)"
+                value={path}
+                onChange={(e) => setPath(e.target.value)}
+                onKeyDown={(e) => e.key === "Enter" && addPath()}
+              />
+              <button className="btn btn-sm" onClick={() => setPicker(true)}>
+                <FolderSearch size={13} /> Browse
+              </button>
+              <button className="btn btn-sm" disabled={!path.trim() || busy} onClick={() => addPath()}>
+                Add
+              </button>
+            </div>
+          )}
         </>
+      )}
+
+      {repick && repick.length > 0 && (
+        <div className="mt-3 flex flex-wrap items-center gap-2 rounded border border-warn/40 bg-warn/5 px-3 py-2 text-xs">
+          <span className="text-warn">
+            The page was reloaded, so these zips need to be picked again before {open ? "starting" : "resuming"}:{" "}
+            {repick.map((z) => z.name).join(", ")}. Work already done is kept.
+          </span>
+          {!open && (
+            <button className="btn btn-sm ml-auto" onClick={() => fileInput.current?.click()}>
+              <Upload size={13} /> Pick zips again
+            </button>
+          )}
+        </div>
       )}
 
       {uploads.length > 0 && (
@@ -303,7 +353,10 @@ export default function SnapchatImport() {
                 </span>
               </div>
               <div className="mt-0.5 h-1 overflow-hidden rounded bg-border">
-                <div className={`h-full ${u.state === "error" ? "bg-danger" : "bg-accent-2"}`} style={{ width: `${u.size ? (u.sent / u.size) * 100 : 0}%` }} />
+                <div
+                  className={`h-full ${u.state === "error" ? "bg-danger" : "bg-accent-2"}`}
+                  style={{ width: `${u.size ? (u.sent / u.size) * 100 : 0}%` }}
+                />
               </div>
             </li>
           ))}
@@ -324,6 +377,7 @@ export default function SnapchatImport() {
                 </span>
                 {z.has_metadata && <span className="badge bg-ok/15 text-ok">dates file</span>}
                 {!z.uploaded && <span className="badge bg-panel-2 text-muted">read in place</span>}
+                {IS_WEB && !z.present && !z.extracted && <span className="badge bg-warn/15 text-warn">pick again</span>}
                 <button
                   className="btn btn-ghost btn-sm ml-auto"
                   title="remove"
@@ -341,7 +395,8 @@ export default function SnapchatImport() {
           <div className="flex items-center gap-2 border-t border-border px-3 py-2">
             <span className="text-xs text-muted">
               {photos} photos{nested ? ` + up to ${nested} inside nested zips` : ""} to check.
-              {!zips.some((z) => z.has_metadata) && " No memories_history.json yet: dates will come from file names (add the zip that contains it if you have it)."}
+              {!zips.some((z) => z.has_metadata) &&
+                " No memories_history.json yet: dates will come from file names (add the zip that contains it if you have it)."}
             </span>
             <button className="btn btn-primary ml-auto" disabled={busy || uploading} onClick={start}>
               <Play size={14} /> Upload and process everything
@@ -387,20 +442,39 @@ export default function SnapchatImport() {
         </details>
       )}
 
-      <details className="mt-3">
-        <summary className="cursor-pointer text-xs text-muted">already unzipped? import an extracted export folder instead</summary>
-        <ExtractedFolderImport />
-      </details>
+      {!IS_WEB && (
+        <details className="mt-3">
+          <summary className="cursor-pointer text-xs text-muted">already unzipped? import an extracted export folder instead</summary>
+          <ExtractedFolderImport />
+        </details>
+      )}
 
-      <FolderPicker
-        open={picker}
-        initial={path}
-        onClose={() => setPicker(false)}
-        onPick={(p) => {
-          setPicker(false);
-          addPath(p);
-        }}
-      />
+      {/* web: the file input stays mounted so a stopped import can be resumed by picking the zips again */}
+      {IS_WEB && !open && (
+        <input
+          ref={fileInput}
+          type="file"
+          accept=".zip,application/zip"
+          multiple
+          className="hidden"
+          onChange={(e) => {
+            uploadAll(Array.from(e.target.files ?? []));
+            e.target.value = "";
+          }}
+        />
+      )}
+
+      {!IS_WEB && (
+        <FolderPicker
+          open={picker}
+          initial={path}
+          onClose={() => setPicker(false)}
+          onPick={(p) => {
+            setPicker(false);
+            addPath(p);
+          }}
+        />
+      )}
     </div>
   );
 }
@@ -437,7 +511,12 @@ function ExtractedFolderImport() {
   return (
     <div className="mt-2">
       <div className="flex gap-2">
-        <input className="input flex-1 font-mono text-xs" placeholder="extracted export folder" value={path} onChange={(e) => setPath(e.target.value)} />
+        <input
+          className="input flex-1 font-mono text-xs"
+          placeholder="extracted export folder"
+          value={path}
+          onChange={(e) => setPath(e.target.value)}
+        />
         <button className="btn btn-sm" onClick={doScan} disabled={!path.trim() || busy}>
           <ScanSearch size={13} /> Scan
         </button>

@@ -67,7 +67,7 @@ function Card({ it, selected, onToggle }: { it: Item; selected: boolean; onToggl
       <Link
         to={`/library?photo=${it.id}`}
         onClick={(e) => e.stopPropagation()}
-        className="absolute bottom-7 right-1 hidden rounded bg-black/60 px-1 text-[10px] text-white group-hover:block"
+        className="absolute bottom-7 right-1 hidden rounded bg-black/60 px-1.5 py-1 text-[11px] text-white group-hover:block pointer-coarse:block"
       >
         open
       </Link>

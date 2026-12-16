@@ -1,12 +1,64 @@
 import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { Download, Film, Play, RotateCcw, Trash2 } from "lucide-react";
-import { del, get, post } from "../api/client";
+import { Download, Film, Play, RotateCcw, Share, Trash2 } from "lucide-react";
+import { IS_WEB, del, get, post } from "../api/client";
 import type { ExportItem, Job, Metric } from "../api/types";
 import { fmtBytes, fmtDateTime } from "../lib/format";
 import { toast } from "../lib/toast";
 import ExportPreview, { type PreviewFrame } from "./ExportPreview";
 import { ConfirmButton, Field, Modal, Toggle } from "./ui";
+
+/**
+ * Web build: hand a finished export to the phone's share sheet (on iPhone: "Save Video" puts it
+ * in Photos), or download it where sharing files isn't available. The file is read before the
+ * share sheet opens; if the browser then says the tap is too old to share, the next tap shares
+ * the file already read.
+ */
+function SaveShareButton({ x }: { x: ExportItem }) {
+  const [file, setFile] = useState<File | null>(null);
+  const [busy, setBusy] = useState(false);
+  const name = x.path?.split("/").pop() || `physiquelapse-${x.id}.${x.format}`;
+  const run = async () => {
+    setBusy(true);
+    try {
+      let f = file;
+      if (!f) {
+        const res = await fetch(x.download_url);
+        if (!res.ok) throw new Error(`could not read the export (HTTP ${res.status})`);
+        const blob = await res.blob();
+        f = new File([blob], name, { type: blob.type || (x.format === "gif" ? "image/gif" : "video/mp4") });
+        setFile(f);
+      }
+      if (navigator.canShare?.({ files: [f] })) {
+        try {
+          await navigator.share({ files: [f], title: name });
+        } catch (e) {
+          const err = e as DOMException;
+          if (err.name === "NotAllowedError") toast.info("Ready: tap Save / Share again");
+          else if (err.name !== "AbortError") throw e;
+        }
+        return;
+      }
+      const url = URL.createObjectURL(f);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = name;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 60_000);
+    } catch (e) {
+      toast.error((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <button className="btn btn-sm btn-primary" onClick={run} disabled={busy} title="share, or save to Photos / Files">
+      <Share size={13} /> Save / Share
+    </button>
+  );
+}
 
 export function useExports() {
   return useQuery({ queryKey: ["exports"], queryFn: () => get<ExportItem[]>("/exports") });
@@ -480,7 +532,10 @@ export default function ExportDialog({
           <button className="btn btn-sm justify-center" onClick={() => setO({ ...DEFAULTS, fps: defaultFps || DEFAULTS.fps })} title="back to the default settings">
             <RotateCcw size={12} /> Reset settings
           </button>
-          <div className="text-[11px] text-muted">Your settings are remembered for next time. Rendering runs in the background (see the job panel).</div>
+          <div className="text-[11px] text-muted">
+            Your settings are remembered for next time. Rendering runs in the background (see the job panel)
+            {IS_WEB ? ", on this device: keep PhysiqueLapse open and the screen on until it's done." : "."}
+          </div>
         </div>
       </div>
 
@@ -493,7 +548,7 @@ export default function ExportDialog({
             {exports.data!.map((x) => (
               <li key={x.id} className="flex flex-wrap items-center gap-2 px-3 py-2 text-sm">
                 <span className="badge bg-panel-2 uppercase text-muted">{x.format}</span>
-                <span className="truncate">{x.path?.split("/").pop() ?? `export #${x.id}`}</span>
+                <span className="min-w-0 truncate">{x.path?.split("/").pop() ?? `export #${x.id}`}</span>
                 <span className="text-xs text-muted">
                   {x.frames ? `${x.frames} photos · ` : ""}
                   {x.size_bytes ? fmtBytes(x.size_bytes) + " · " : ""}
@@ -509,7 +564,8 @@ export default function ExportDialog({
                     >
                       <Play size={13} />
                     </button>
-                    <a className="btn btn-sm" href={x.download_url} title="save to your computer">
+                    {IS_WEB && <SaveShareButton x={x} />}
+                    <a className="btn btn-sm" href={x.download_url} download={IS_WEB ? x.path?.split("/").pop() || true : undefined} title={IS_WEB ? "download / open the file" : "save to your computer"}>
                       <Download size={13} />
                     </a>
                   </>
@@ -530,9 +586,9 @@ export default function ExportDialog({
                 {watching === x.id && x.status === "done" && (
                   <div className="w-full pt-2">
                     {x.format === "mp4" ? (
-                      <video src={x.download_url} controls autoPlay loop className="mx-auto max-h-[60vh] rounded border border-border bg-black" />
+                      <video src={x.download_url} controls autoPlay loop muted playsInline className="mx-auto max-h-[60vh] max-w-full rounded border border-border bg-black" />
                     ) : (
-                      <img src={x.download_url} alt="" className="mx-auto max-h-[60vh] rounded border border-border" />
+                      <img src={x.download_url} alt="" className="mx-auto max-h-[60vh] max-w-full rounded border border-border" />
                     )}
                   </div>
                 )}

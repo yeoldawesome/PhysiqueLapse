@@ -1,4 +1,4 @@
-import { ApiError, get, post, apiUrl } from "../api/client";
+import { ApiError, IS_WEB, get, post, apiUrl } from "../api/client";
 import type { ImportSession, Job } from "../api/types";
 
 export interface PickedFile {
@@ -130,6 +130,15 @@ async function openSession(): Promise<number> {
 }
 
 async function putChunk(sid: number, item: UploadItem, blob: Blob, signal?: AbortSignal): Promise<UploadItem> {
+  if (IS_WEB) {
+    // web build: hand the File straight to the in-page router (no network, no copy)
+    const { handle } = await import("../web/router");
+    const r = await handle("PUT", `/imports/upload-session/${sid}/files/${item.id}?offset=${item.received}`, new Headers({ "Content-Type": blob.type || "application/octet-stream" }), blob);
+    const text = typeof r.body === "string" ? r.body : r.body ? await r.body.text() : "";
+    const data = text ? JSON.parse(text) : {};
+    if (r.status >= 400) throw new ApiError(r.status, String(data.detail ?? r.status));
+    return data as UploadItem;
+  }
   const res = await fetch(apiUrl(`/imports/upload-session/${sid}/files/${item.id}?offset=${item.received}`), {
     method: "PUT",
     body: blob,
@@ -161,7 +170,8 @@ async function sendFile(sid: number, p: PickedFile, onBytes: (n: number) => void
     const end = Math.min(item.size, item.received + item.chunk_size);
     try {
       const before = item.received;
-      item = await putChunk(sid, item, p.file.slice(item.received, end), signal);
+      const part = item.received === 0 && end === p.file.size ? p.file : p.file.slice(item.received, end);
+      item = await putChunk(sid, item, part, signal);
       onBytes(item.received - before);
       tries = 0;
     } catch (e) {

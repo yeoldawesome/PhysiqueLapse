@@ -1,0 +1,111 @@
+# Web version (iPhone / any browser) on GitHub Pages: https://<owner>.github.io/PhysiqueLapse/
+#
+# Builds frontend/ in web mode (everything runs in the visitor's browser, see docs/web.md) and
+# deploys it with GitHub Actions. One-time repository setup:
+#   Settings -> Pages -> Build and deployment -> Source: "GitHub Actions"
+#   Settings -> Environments -> github-pages -> Deployment branches and tags: add `webapp`
+#   (by default only the default branch may deploy to github-pages)
+name: Pages
+
+on:
+  push:
+    branches: [webapp]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+# one deployment at a time; a newer push replaces a queued one, a running deploy finishes
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install frontend dependencies
+        working-directory: frontend
+        run: npm ci
+
+      # ---- models: pose / face models (downloaded by prepare-web-assets.mjs) and CLIP (built
+      # from the PyTorch weights by build_clip_web.py). Both cached, so a push that doesn't
+      # touch them doesn't download or rebuild ~250 MB.
+      - name: Cache pose and face models
+        uses: actions/cache@v4
+        with:
+          path: |
+            frontend/public/models/*.task
+            frontend/public/models/*.onnx
+          key: web-models-${{ hashFiles('frontend/scripts/prepare-web-assets.mjs') }}
+
+      - name: Cache CLIP for the browser
+        id: clip-cache
+        uses: actions/cache@v4
+        with:
+          path: frontend/public/models/clip
+          key: web-clip-${{ hashFiles('backend/scripts/build_clip_web.py', 'backend/app/services/abs_view.py', 'backend/app/services/face_view.py', 'backend/app/services/sleeves.py', 'backend/app/settings.py', 'backend/app/services/model_files.py') }}
+
+      - uses: actions/setup-python@v5
+        if: steps.clip-cache.outputs.cache-hit != 'true'
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: .github/workflows/pages.yml
+
+      - name: Build CLIP for the browser
+        if: steps.clip-cache.outputs.cache-hit != 'true'
+        run: |
+          python -m pip install --upgrade pip
+          # CPU-only PyTorch (the CUDA wheels are ~2 GB); versions as in backend/pyproject.toml
+          python -m pip install "torch>=2.6" --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install "open_clip_torch>=2.26" "onnx>=1.16" "onnxruntime>=1.18" safetensors numpy pillow
+          python backend/scripts/build_clip_web.py
+
+      # ---- the app (prebuild:web copies the WebAssembly runtimes and fetches missing models)
+      - name: Build the web app
+        working-directory: frontend
+        run: npm run build:web
+
+      - name: Finish the site (SPA deep links, no Jekyll)
+        working-directory: frontend/dist-web
+        run: |
+          cp index.html 404.html
+          touch .nojekyll
+          if grep -q "__PL_BUILD__" sw.js; then echo "::error::service worker was not stamped with a build version"; exit 1; fi
+
+      # GitHub Pages: every file under 100 MB, the whole site under 1 GB
+      - name: Check GitHub Pages size limits
+        working-directory: frontend/dist-web
+        run: |
+          big=$(find . -type f -size +99M)
+          if [ -n "$big" ]; then echo "::error::files over 100 MB: $big"; exit 1; fi
+          total=$(du -sb . | cut -f1)
+          echo "site size: $((total / 1048576)) MB"
+          find . -type f -size +10M -exec ls -la {} \; | awk '{print $5, $9}' | sort -rn
+          if [ "$total" -gt 1000000000 ]; then echo "::error::site is over 1 GB"; exit 1; fi
+
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: frontend/dist-web
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4

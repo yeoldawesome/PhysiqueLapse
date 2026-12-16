@@ -108,7 +108,7 @@ export default function PhotoDrawer({ photoId, onClose, onAccepted }: { photoId:
           )}
           <div className="flex gap-1.5">
             <select
-              className="select flex-1"
+              className="select min-w-0 flex-1"
               value={p.pose_category_id ?? ""}
               disabled={busy}
               onChange={(e) => {

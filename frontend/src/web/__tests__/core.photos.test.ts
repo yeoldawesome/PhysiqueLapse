@@ -1,0 +1,248 @@
+import "fake-indexeddb/auto";
+import { beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { blobs, db, type PhotoRow } from "../db";
+import { handle } from "../router";
+import { applyPatch, seedLibrary, BUILTIN_CATEGORIES } from "../api/core";
+import "../api/metrics";
+import "../api/imports";
+import "../api/backup";
+import { deletePhoto, newPhotoRow, processingChain } from "../services/ingest";
+import { readZipEntry, readZipIndex, ZipWriter, crc32 } from "../api/backup";
+
+async function call<T = any>(method: string, url: string, body?: unknown): Promise<{ status: number; data: T }> {
+  const r = await handle(method, url, new Headers(body !== undefined ? { "content-type": "application/json" } : {}), body ?? null);
+  const text = typeof r.body === "string" ? r.body : r.body ? await r.body.text() : "";
+  return { status: r.status, data: text && (r.headers["content-type"] ?? "").includes("json") ? JSON.parse(text) : (text as T) };
+}
+
+function photo(fields: Partial<PhotoRow>): PhotoRow {
+  const sha = Math.random().toString(16).slice(2).padEnd(64, "0");
+  return db.insert("photos", newPhotoRow({ sha256: sha, original_filename: "x.jpg", ext: "jpg", ...fields }));
+}
+
+beforeAll(async () => {
+  await db.open();
+});
+
+beforeEach(() => {
+  for (const t of ["photos", "categories", "alignments", "labels", "features", "candidates", "settings", "metrics", "metric_entries", "import_sessions"] as const) db.clear(t);
+  seedLibrary();
+});
+
+describe("seeding (db._seed)", () => {
+  it("creates the built-in groups once, Other and Weight", () => {
+    const cats = db.all("categories").sort((a, b) => a.sort_order - b.sort_order);
+    expect(cats.map((c) => c.rule_key)).toEqual(BUILTIN_CATEGORIES.map(([, k]) => k));
+    expect(cats.find((c) => c.rule_key === "back_double_bicep")!.anchor_mode).toBe("ears");
+    expect(db.all("metrics")).toMatchObject([{ name: "Weight", unit: "lb", is_builtin: true, kind: "weight", decimals: 1 }]);
+    // deleting a built-in is not undone on the next start
+    const fdb = cats[0];
+    db.delete("categories", fdb.id);
+    seedLibrary();
+    expect(db.count("categories")).toBe(BUILTIN_CATEGORIES.length - 1);
+    // ...but Other always comes back
+    db.deleteWhere("categories", (c) => c.rule_key === "other");
+    seedLibrary();
+    expect(db.first("categories", (c) => c.rule_key === "other")).toBeTruthy();
+  });
+});
+
+describe("GET /photos", () => {
+  it("filters, sorts and pages like the desktop", async () => {
+    const cat = db.first("categories", (c) => c.rule_key === "front_relaxed")!;
+    const a = photo({ taken_at: "2024-01-01T10:00:00", pose_category_id: cat.id, original_filename: "Alpha.jpg" });
+    const b = photo({ taken_at: "2024-01-03T23:59:59", notes: "Leg day", excluded: true, original_filename: "beta.jpg" });
+    const c = photo({ taken_at: null, taken_at_confidence: "low", landmarks_status: "none", original_filename: "gamma.jpg" });
+    const d = photo({ taken_at: "2024-01-02T00:00:00", abs_visible: true, sleeves: true, person_status: "me", taken_at_source: "filename", taken_at_confidence: "medium" });
+    db.put("alignments", { photo_id: d.id, reference_photo_id: null, pose_category_id: null, canvas_w: 1080, canvas_h: 1350, scale: 1, rotation_deg: 0, tx: 0, ty: 0, method: "auto", scale_basis_used: "torso", flags: { clamped: true }, residual_px: null, joint_residual_px: null, has_output: true, stale: false, computed_at: "2024-01-02T00:00:00" });
+    const ids = async (q: string) => (await call("GET", `/photos${q}`)).data.items.map((p: { id: number }) => p.id);
+    expect(await ids("")).toEqual([b.id, d.id, a.id, c.id]);
+    expect(await ids("?sort=taken_at_asc")).toEqual([a.id, d.id, b.id, c.id]);
+    expect(await ids("?sort=filename")).toEqual([a.id, b.id, c.id, d.id]);
+    expect(await ids(`?pose_id=${cat.id}`)).toEqual([a.id]);
+    expect(await ids("?pose_id=none")).toEqual([b.id, d.id, c.id]);
+    expect(await ids("?from=2024-01-02&to=2024-01-03")).toEqual([b.id, d.id]);
+    expect(await ids("?no_date=true")).toEqual([c.id]);
+    expect(await ids("?excluded=hide")).toEqual([d.id, a.id, c.id]);
+    expect(await ids("?excluded=only")).toEqual([b.id]);
+    expect(await ids("?q=LEG")).toEqual([b.id]);
+    expect(await ids("?q=alp")).toEqual([a.id]);
+    expect(await ids("?abs=visible")).toEqual([d.id]);
+    expect(await ids("?sleeves=hide")).toEqual([b.id, a.id, c.id]);
+    expect(await ids("?sleeves=only")).toEqual([d.id]);
+    expect(await ids("?person=me")).toEqual([d.id]);
+    expect(await ids("?person=unscanned")).toEqual([b.id, a.id, c.id]);
+    expect(await ids("?date_source=low_confidence")).toEqual([b.id, a.id, c.id]);
+    expect(await ids("?date_source=filename")).toEqual([d.id]);
+    expect(await ids("?flagged=true")).toEqual([d.id, c.id]);
+    expect(await ids("?flagged=false")).toEqual([b.id, a.id]);
+    expect(await ids("?landmarks=none")).toEqual([c.id]);
+    const page = (await call("GET", "/photos?page=2&page_size=3")).data;
+    expect(page).toMatchObject({ total: 4, page: 2, page_size: 3, pages: 2 });
+    expect(page.items.map((p: { id: number }) => p.id)).toEqual([c.id]);
+    expect((await call("GET", "/photos?page_size=5000")).status).toBe(422);
+    expect((await call("GET", "/photos?pose_id=abc")).status).toBe(422);
+    const one = (await call("GET", `/photos/${d.id}`)).data;
+    expect(one.aligned_url).toMatch(new RegExp(`/api/photos/${d.id}/aligned\\?v=`));
+    expect(one).toMatchObject({ pose_category_name: null, is_reference: false, has_label: false });
+  });
+});
+
+describe("apply_patch", () => {
+  it("manual pose: label upsert, stale alignment, reference reset", async () => {
+    const [c1, c2] = db.all("categories");
+    const p = photo({ pose_category_id: c1.id, pose_source: "group", pose_confidence: 0.4, pose_needs_review: true });
+    c1.reference_photo_id = p.id;
+    db.put("categories", c1);
+    db.put("features", { photo_id: p.id, vector: [1, 2, 3], version: 1, computed_at: "2024-01-01T00:00:00" });
+    db.put("alignments", { photo_id: p.id, reference_photo_id: null, pose_category_id: c1.id, canvas_w: 1, canvas_h: 1, scale: 1, rotation_deg: 0, tx: 0, ty: 0, method: "auto", scale_basis_used: "torso", flags: {}, residual_px: null, joint_residual_px: null, has_output: true, stale: false, computed_at: "2024-01-01T00:00:00" });
+    const r = await call("PATCH", `/photos/${p.id}`, { pose_category_id: c2.id });
+    expect(r.status).toBe(200);
+    expect(r.data).toMatchObject({ pose_category_id: c2.id, pose_source: "manual", pose_confidence: 1, pose_needs_review: false });
+    expect(db.get("categories", c1.id)!.reference_photo_id).toBeNull();
+    expect(db.get("alignments", p.id)!.stale).toBe(true);
+    expect(db.where("labels", (l) => l.photo_id === p.id)).toMatchObject([{ pose_category_id: c2.id, vector: [1, 2, 3] }]);
+    expect((await call("PATCH", `/photos/${p.id}`, { pose_category_id: 99999 })).status).toBe(404);
+    await call("PATCH", `/photos/${p.id}`, { clear_pose: true });
+    expect(db.get("photos", p.id)).toMatchObject({ pose_category_id: null, pose_source: "none" });
+    expect(db.count("labels", (l) => l.photo_id === p.id)).toBe(0);
+  });
+
+  it("flip, dates, flags, notes", async () => {
+    const p = photo({ pose_source: "group", pose_confidence: 0.9, abs_score: 0.7, face_score: 0.5, sleeves_score: 0.2 });
+    db.put("features", { photo_id: p.id, vector: [1], version: 1, computed_at: "2024-01-01T00:00:00" });
+    applyPatch(p, { flip_horizontal: true });
+    expect(p).toMatchObject({ flip_horizontal: true, flip_source: "manual", pose_confidence: null });
+    expect(db.get("features", p.id)).toBeUndefined();
+    const r = await call("PATCH", `/photos/${p.id}`, { taken_at: "2024-05-06T07:08", notes: "" });
+    expect(r.data).toMatchObject({ taken_at: "2024-05-06T07:08:00", taken_at_source: "manual", taken_at_confidence: "high", notes: null });
+    applyPatch(p, { clear_date: true });
+    expect(p).toMatchObject({ taken_at: null, taken_at_source: "none", taken_at_confidence: "low" });
+    applyPatch(p, { abs_visible: false, face_visible: true });
+    expect(p).toMatchObject({ abs_visible: false, abs_source: "manual", face_visible: true, face_source: "manual" });
+    applyPatch(p, { abs_auto: true, face_auto: true, sleeves_auto: true });
+    // thresholds: abs 0.5, face 0.85, sleeves 0.5
+    expect(p).toMatchObject({ abs_visible: true, abs_source: "auto", face_visible: false, face_source: "auto", sleeves: true, sleeves_source: "auto" });
+    expect((await call("PATCH", `/photos/${p.id}`, { taken_at: "garbage" })).status).toBe(422);
+  });
+
+  it("bulk: shift dates, accept pose, rederive from filename, delete", async () => {
+    const cat = db.all("categories")[0];
+    const a = photo({ taken_at: "2024-01-01T12:00:00", pose_category_id: cat.id, pose_source: "group", original_filename: "IMG_20230202_101010.jpg" });
+    const b = photo({ taken_at: null });
+    let r = await call("POST", "/photos/bulk", { ids: [a.id, b.id], date_shift_days: 1.5 });
+    expect(r.data).toEqual({ updated: 2, skipped: 1 });
+    expect(db.get("photos", a.id)!.taken_at).toBe("2024-01-03T00:00:00");
+    r = await call("POST", "/photos/bulk", { ids: [a.id, b.id], accept_pose: true });
+    expect(r.data).toEqual({ updated: 2, skipped: 1 });
+    expect(db.get("photos", a.id)!.pose_source).toBe("manual");
+    r = await call("POST", "/photos/bulk", { ids: [a.id, b.id], rederive_date_from: "filename" });
+    expect(r.data).toEqual({ updated: 2, skipped: 1 });
+    expect(db.get("photos", a.id)).toMatchObject({ taken_at: "2023-02-02T10:10:10", taken_at_source: "filename", taken_at_confidence: "medium" });
+    await blobs.put(`thumb/${a.id}`, new Blob(["x"]));
+    r = await call("POST", "/photos/bulk", { ids: [a.id], delete: true });
+    expect(r.data).toEqual({ updated: 1, skipped: 0 });
+    expect(db.get("photos", a.id)).toBeUndefined();
+    expect(await blobs.has(`thumb/${a.id}`)).toBe(false);
+    expect(db.first("candidates", (c) => c.sha256 === a.sha256)).toMatchObject({ decision: "deleted", decided_by: "user", photo_id: null });
+    await deletePhoto(db.get("photos", b.id)!, { remember: false });
+    expect(db.first("candidates", (c) => c.sha256 === b.sha256)).toBeUndefined();
+  });
+
+  it("processing chain like ingest.processing_chain", () => {
+    expect(processingChain([1, 2], true)).toEqual([
+      { type: "extract_landmarks", params: { ids: [1, 2] } },
+      { type: "classify_poses", params: { ids: [1, 2] } },
+      { type: "align_photos", params: { ids: [1, 2] } },
+    ]);
+    expect(processingChain([3], false)).toEqual([
+      { type: "extract_landmarks", params: { ids: [3] } },
+      { type: "group_poses", params: {} },
+      { type: "align_photos", params: { force: true } },
+    ]);
+  });
+});
+
+describe("dashboard, settings, metrics routes", () => {
+  it("dashboard shape", async () => {
+    const cat = db.all("categories")[0];
+    const p = photo({ taken_at: "2024-01-01T00:00:00", pose_category_id: cat.id, abs_visible: true, abs_score: 0.9, landmarks_status: "ok" });
+    const d = (await call("GET", "/dashboard")).data;
+    expect(d.counts).toMatchObject({ photos: 1, unassigned: 0, no_date: 0, landmarks_pending: 0 });
+    expect(d.categories[0].cover).toEqual({ photo_id: p.id, thumb_url: `/api/photos/${p.id}/thumb`, flip_horizontal: false });
+    expect(d.abs).toEqual({ visible: 1, checked: 1, unchecked: 0, cover_url: `/api/photos/${p.id}/abs` });
+    expect(d.face).toMatchObject({ visible: 0, cover_url: null });
+    expect(d.people).toMatchObject({ unscanned: 1, total: 1 });
+    expect(d.date_span).toEqual({ first: "2024-01-01T00:00:00", last: "2024-01-01T00:00:00" });
+    expect(d.weight).toBeNull();
+  });
+
+  it("settings units change converts weights", async () => {
+    const w = db.first("metrics", (m) => m.kind === "weight")!;
+    await call("POST", "/metrics/entries", { metric_id: w.id, date: "2024-01-01", value: 220.462 });
+    const r = await call("PUT", "/settings", { units: "kg" });
+    expect(r.data.units).toBe("kg");
+    expect(db.first("metric_entries", () => true)!.value).toBe(100);
+    expect((await call("PUT", "/settings", { units: "stone" })).status).toBe(422);
+    const dash = (await call("GET", "/dashboard")).data;
+    expect(dash.weight).toMatchObject({ unit: "kg", latest: 100, entries: 1, change: 0 });
+    const s = (await call("GET", "/metrics/sample-csv?format=wide")) as { status: number; data: string };
+    expect(s.data.startsWith("date,Weight")).toBe(true);
+    const at = (await call("GET", "/stats/at?date=2024-01-03")).data;
+    expect(at[0]).toMatchObject({ value: 100, offset_label: "2 days earlier" });
+  });
+});
+
+describe("backup zip", () => {
+  it("round-trips stored and deflated entries", async () => {
+    const z = new ZipWriter();
+    const img = new Uint8Array(1000).map((_, i) => (i * 31) & 255);
+    z.addStored("blobs/original/1", new Blob([img]), crc32(img));
+    z.addDeflated("tables/photos.json", new TextEncoder().encode(JSON.stringify([{ id: 1 }])));
+    const zip = z.finish();
+    const idx = await readZipIndex(zip);
+    expect(idx.map((e) => e.name)).toEqual(["blobs/original/1", "tables/photos.json"]);
+    const b = new Uint8Array(await (await readZipEntry(zip, idx[0])).arrayBuffer());
+    expect(b).toEqual(img);
+    expect(JSON.parse(await (await readZipEntry(zip, idx[1])).text())).toEqual([{ id: 1 }]);
+    expect(crc32(new TextEncoder().encode("123456789"))).toBe(0xcbf43926);
+  });
+});
+
+async function waitJob(id: number) {
+  for (;;) {
+    await new Promise((r) => setTimeout(r, 20));
+    const j = db.get("jobs", id)!;
+    if (j.status !== "queued" && j.status !== "running") return j;
+  }
+}
+
+describe("backup export -> restore", () => {
+  it("round-trips the library", async () => {
+    const p = photo({ taken_at: "2024-01-01T00:00:00", notes: "keep me" });
+    await blobs.put(`original/${p.id}`, new Blob([new Uint8Array([1, 2, 3])], { type: "image/jpeg" }));
+    await blobs.put(`thumb/${p.id}`, new Blob([new Uint8Array([4, 5])], { type: "image/jpeg" }));
+    await blobs.put(`fullres/${p.id}`, new Blob([new Uint8Array([9])], { type: "image/jpeg" }));
+    await db.flush();
+    const ex = (await call("GET", "/backup/export")).data;
+    const j1 = await waitJob(ex.id);
+    expect(j1.status).toBe("done");
+    expect(j1.result.url).toBe("/api/backup/download");
+    const dl = await handle("GET", "/backup/download");
+    expect(dl.headers["content-disposition"]).toMatch(/physiquelapse-backup-\d{4}-\d{2}-\d{2}\.zip/);
+    const zip = dl.body as Blob;
+    // wipe, then restore
+    db.clear("photos");
+    await blobs.delete(`original/${p.id}`);
+    expect((await call("POST", "/backup/import", undefined)).status).toBe(422); // confirm missing
+    const r = await handle("POST", "/backup/import?confirm=REPLACE", new Headers({ "content-type": "application/zip" }), zip);
+    const j2 = await waitJob(JSON.parse(r.body as string).id);
+    expect(j2.error).toBeNull();
+    expect(db.get("photos", p.id)).toMatchObject({ notes: "keep me", taken_at: "2024-01-01T00:00:00" });
+    const o = await blobs.get(`original/${p.id}`);
+    expect(new Uint8Array(await o!.arrayBuffer())).toEqual(new Uint8Array([1, 2, 3]));
+    expect(o!.type).toBe("image/jpeg");
+    expect(await blobs.has(`fullres/${p.id}`)).toBe(false); // regenerable: not in the backup
+    expect(db.count("categories")).toBe(BUILTIN_CATEGORIES.length);
+  });
+});

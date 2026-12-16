@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { FolderInput, FolderSearch } from "lucide-react";
-import { post } from "../api/client";
+import { IS_WEB, post } from "../api/client";
 import { useCandidates, useImports } from "../api/queries";
 import type { ImportSession, Job } from "../api/types";
 import Uploader from "../components/Uploader";
@@ -99,12 +99,20 @@ export default function Import() {
 
   return (
     <div>
-      <PageHeader title="Import" subtitle="Upload a zip or folder, then PhysiqueLapse extracts photos, finds poses and aligns them automatically." />
+      <PageHeader
+        title="Import"
+        subtitle={
+          IS_WEB
+            ? "Add photos or a Snapchat export; PhysiqueLapse finds poses and aligns them automatically. Everything stays in this browser."
+            : "Upload a zip or folder, then PhysiqueLapse extracts photos, finds poses and aligns them automatically."
+        }
+      />
       <div className="flex max-w-5xl flex-col gap-4 p-3 md:p-6">
         <SnapchatImport />
 
-        <div className="grid gap-4 md:grid-cols-2">
+        <div className={IS_WEB ? "grid gap-4" : "grid gap-4 md:grid-cols-2"}>
           <Uploader />
+          {!IS_WEB && (
           <div className="card p-4">
             <div className="mb-3 flex items-center gap-2">
               <FolderInput size={16} className="text-accent" />
@@ -130,6 +138,7 @@ export default function Import() {
               </button>
             </div>
           </div>
+          )}
         </div>
 
         <div className="card">
@@ -185,6 +194,7 @@ export default function Import() {
           )}
         </div>
       </div>
+      {!IS_WEB && (
       <FolderPicker
         open={picker}
         initial={path}
@@ -194,6 +204,7 @@ export default function Import() {
           setPicker(false);
         }}
       />
+      )}
       {detail && <SessionDetail session={detail} onClose={() => setDetail(null)} />}
     </div>
   );

@@ -4,17 +4,56 @@
  * 1. /api/* requests (images in <img>, videos, downloads, raw fetches) are forwarded to the open
  *    app page, which answers them from its in-browser database (src/web/bridge.ts). Nothing is
  *    sent over the network: the "server" is the page itself.
- * 2. The app shell (HTML, JS, CSS, models) is cached so the app opens offline, like an installed app.
+ * 2. The app shell (HTML, JS, CSS) and the models are cached so the app opens offline, like an
+ *    installed app.
+ *
+ * Versions: the web build (vite.config.ts, plugin "pl-web-finish") replaces __PL_BUILD__ with a
+ * hash of the built app and __PL_ASSETS__ with a hash of the model / WebAssembly files. A new
+ * deploy therefore changes this file, the browser installs the new worker, and it starts a new
+ * shell cache. Pages are always fetched network-first, so index.html is never served stale
+ * while online. The previous shell cache is kept for one more version (an open page of the old
+ * version may still load one of its lazy chunks); older ones are deleted. Models live in their
+ * own cache that only changes when the model files change (they are ~100 MB; no re-download per deploy).
  *
  * Only used by the web build; the desktop build never registers it.
  */
-const CACHE = "pl-shell-v1";
+const BUILD = "__PL_BUILD__";
+const ASSETS = "__PL_ASSETS__";
+const SHELL = `pl-shell-${BUILD}`;
+const MODELS = `pl-models-${ASSETS}`;
+const META = "/__pl_cache_meta__";
 
-self.addEventListener("install", () => self.skipWaiting());
+self.addEventListener("install", (e) => {
+  e.waitUntil(
+    (async () => {
+      const c = await caches.open(SHELL);
+      await c.put(META, new Response(JSON.stringify({ created: Date.now() })));
+      await self.skipWaiting();
+    })(),
+  );
+});
+
 self.addEventListener("activate", (e) => {
   e.waitUntil(
     (async () => {
-      for (const k of await caches.keys()) if (k.startsWith("pl-shell-") && k !== CACHE) await caches.delete(k);
+      const keys = await caches.keys();
+      // models: only the current set
+      for (const k of keys) if (k.startsWith("pl-models-") && k !== MODELS) await caches.delete(k);
+      // shells: the current one and the newest older one
+      const older = [];
+      for (const k of keys) {
+        if (!k.startsWith("pl-shell-") || k === SHELL) continue;
+        let created = 0;
+        try {
+          const r = await (await caches.open(k)).match(META);
+          created = r ? (await r.json()).created || 0 : 0;
+        } catch {
+          /* unreadable: oldest */
+        }
+        older.push({ k, created });
+      }
+      older.sort((a, b) => b.created - a.created);
+      for (const { k } of older.slice(1)) await caches.delete(k);
       await self.clients.claim();
     })(),
   );
@@ -30,27 +69,31 @@ self.addEventListener("fetch", (e) => {
     e.respondWith(forward(e));
     return;
   }
-  if (e.request.method !== "GET") return;
+  if (e.request.method !== "GET" || e.request.headers.has("range")) return;
   e.respondWith(shell(e.request, url, base));
 });
 
 /** Network first for pages, cache first for hashed assets and models; everything cached for offline. */
 async function shell(req, url, base) {
-  const cache = await caches.open(CACHE);
-  const immutable = url.pathname.startsWith(base + "assets/") || url.pathname.startsWith(base + "models/") || url.pathname.startsWith(base + "mediapipe/") || url.pathname.startsWith(base + "ort/");
-  if (immutable) {
-    const hit = await cache.match(req);
+  const p = url.pathname;
+  const model = p.startsWith(base + "models/") || p.startsWith(base + "mediapipe/") || p.startsWith(base + "ort/");
+  const hashed = p.startsWith(base + "assets/"); // Vite's content-hashed files never change
+  if (model || hashed) {
+    const cache = await caches.open(model ? MODELS : SHELL);
+    const hit = (await cache.match(req)) || (await caches.match(req)); // also an older shell's copy
     if (hit) return hit;
     const res = await fetch(req);
     if (res.ok && res.status === 200) cache.put(req, res.clone());
     return res;
   }
+  const cache = await caches.open(SHELL);
   try {
-    const res = await fetch(req);
+    // pages revalidate with the server (GitHub Pages lets browsers cache HTML for 10 minutes)
+    const res = await fetch(req.mode === "navigate" ? new Request(req.url, { cache: "no-cache", credentials: "same-origin" }) : req);
     if (res.ok && res.status === 200) cache.put(req, res.clone());
     return res;
   } catch (err) {
-    const hit = (await cache.match(req)) || (req.mode === "navigate" ? await cache.match(base) || await cache.match(base + "index.html") : null);
+    const hit = (await cache.match(req)) || (req.mode === "navigate" ? (await cache.match(base)) || (await cache.match(base + "index.html")) : null);
     if (hit) return hit;
     throw err;
   }

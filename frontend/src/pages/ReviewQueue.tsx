@@ -43,7 +43,7 @@ function ScoreHistogram({ h }: { h: Histogram }) {
         {h.counts.map((c, i) => {
           const ht = (c / max) * 38;
           return (
-            <g key={i} onMouseEnter={() => setHover(i)}>
+            <g key={i} onPointerEnter={() => setHover(i)} onPointerDown={() => setHover(i)}>
               <rect x={i * W} y={0} width={W} height={40} fill="transparent" />
               <rect x={i * W + 0.3} y={40 - ht} width={W - 0.6} height={ht} rx={0.6} fill={hover === i ? "var(--color-accent)" : "var(--color-accent-2)"} />
             </g>

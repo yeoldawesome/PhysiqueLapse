@@ -188,20 +188,40 @@ export default function Editor() {
     ),
   );
 
-  // ---- pointer interaction ----
+  // ---- pointer interaction (mouse, pen and touch; two fingers pinch to zoom and twist to rotate) ----
   const drag = useRef<{ kind: "move" | "head" | "hip"; x: number; y: number; t: T } | null>(null);
-  const toCanvas = (e: React.PointerEvent | React.WheelEvent): [number, number] => {
+  const pointers = useRef(new Map<number, [number, number]>());
+  const pinch = useRef<{ d: number; a: number; mid: [number, number]; t: T } | null>(null);
+  const toCanvas = (e: { clientX: number; clientY: number }): [number, number] => {
     const r = stageRef.current!.getBoundingClientRect();
     return [(e.clientX - r.left) / k, (e.clientY - r.top) / k];
+  };
+  const pinchState = (cur: T) => {
+    const [p, q] = [...pointers.current.values()];
+    return { d: Math.hypot(q[0] - p[0], q[1] - p[1]), a: Math.atan2(q[1] - p[1], q[0] - p[0]), mid: [(p[0] + q[0]) / 2, (p[1] + q[1]) / 2] as [number, number], t: cur };
   };
   const onPointerDown = (e: React.PointerEvent, kind: "move" | "head" | "hip" = "move") => {
     if (!t || before) return;
     e.stopPropagation();
     (e.target as Element).setPointerCapture(e.pointerId);
     const [x, y] = toCanvas(e);
+    pointers.current.set(e.pointerId, [x, y]);
+    if (kind === "move" && pointers.current.size === 2) {
+      drag.current = null;
+      pinch.current = pinchState(t);
+      return;
+    }
     drag.current = { kind, x, y, t };
   };
   const onPointerMove = (e: React.PointerEvent) => {
+    if (pointers.current.has(e.pointerId)) pointers.current.set(e.pointerId, toCanvas(e));
+    const pz = pinch.current;
+    if (pz && pointers.current.size >= 2) {
+      const now = pinchState(pz.t);
+      const r = about(pz.t, pz.mid, now.d / Math.max(1, pz.d), ((now.a - pz.a) * 180) / Math.PI);
+      setT({ ...r, tx: r.tx + now.mid[0] - pz.mid[0], ty: r.ty + now.mid[1] - pz.mid[1] });
+      return;
+    }
     const d = drag.current;
     if (!d) return;
     const [x, y] = toCanvas(e);
@@ -213,7 +233,15 @@ export default function Editor() {
       setAnchors({ ...anchors, [d.kind]: src });
     }
   };
-  const onPointerUp = () => {
+  const onPointerUp = (e: React.PointerEvent) => {
+    pointers.current.delete(e.pointerId);
+    if (pinch.current) {
+      // one finger left after a pinch: carry on dragging from here
+      pinch.current = null;
+      const rest = [...pointers.current.values()][0];
+      drag.current = rest && t ? { kind: "move", x: rest[0], y: rest[1], t } : null;
+      return;
+    }
     const d = drag.current;
     drag.current = null;
     if (d && d.kind !== "move" && anchors) saveAnchors(anchors);
@@ -288,10 +316,11 @@ export default function Editor() {
           <div
             ref={stageRef}
             className="relative overflow-hidden bg-[#18181b] shadow-2xl"
-            style={{ width: ctx.canvas_w * k, height: ctx.canvas_h * k, cursor: before ? "default" : "grab" }}
+            style={{ width: ctx.canvas_w * k, height: ctx.canvas_h * k, cursor: before ? "default" : "grab", touchAction: "none" }}
             onPointerDown={(e) => onPointerDown(e, "move")}
             onPointerMove={onPointerMove}
             onPointerUp={onPointerUp}
+            onPointerCancel={onPointerUp}
           >
             <div className="absolute left-0 top-0 origin-top-left" style={{ width: ctx.canvas_w, height: ctx.canvas_h, transform: `scale(${k})` }}>
               <img
@@ -340,8 +369,8 @@ export default function Editor() {
                     <div
                       key={n}
                       title={`drag to the true ${n === "head" ? "head centre" : "hip centre"} in this photo`}
-                      className="absolute h-4 w-4 -translate-x-1/2 -translate-y-1/2 cursor-move rounded-full border-2 border-white bg-accent-2 shadow"
-                      style={{ left: p[0] * k, top: p[1] * k }}
+                      className="absolute h-4 w-4 -translate-x-1/2 -translate-y-1/2 cursor-move rounded-full border-2 border-white bg-accent-2 shadow before:absolute before:-inset-3 before:content-[''] pointer-coarse:h-6 pointer-coarse:w-6"
+                      style={{ left: p[0] * k, top: p[1] * k, touchAction: "none" }}
                       onPointerDown={(e) => onPointerDown(e, n)}
                     />
                   );
@@ -393,7 +422,7 @@ export default function Editor() {
             {flags.length > 0 && <div className="text-warn">{flags.map((f) => f.replace(/_/g, " ")).join(", ")}</div>}
           </div>
           <div className="text-[11px] leading-relaxed text-muted">
-            Drag the photo to move it, wheel to zoom, Alt+wheel or Q/E to rotate, arrows to nudge. Hold Shift for fine control. Yellow crosses are the
+            Drag the photo to move it, wheel (or pinch) to zoom, Alt+wheel, Q/E or a two-finger twist to rotate, arrows to nudge. Hold Shift for fine control. Yellow crosses are the
             reference's head, shoulder and hip targets. Drag the blue dots onto the true head and hip centre of this photo to re-solve.
           </div>
         </aside>

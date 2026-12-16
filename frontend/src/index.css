@@ -105,3 +105,43 @@ input[type="number"]::-webkit-inner-spin-button {
     opacity: 1;
   }
 }
+
+/* ---------------------------------------------------------------- phones and touch screens */
+
+html {
+  -webkit-text-size-adjust: 100%;
+  text-size-adjust: 100%;
+}
+body {
+  overscroll-behavior-y: none; /* no rubber-band bounce of the whole app shell */
+  -webkit-tap-highlight-color: transparent;
+}
+
+/* iOS Safari zooms into any focused field with text under 16px: keep fields at 16px on phones.
+   Unlayered, so it wins over the text-sm / text-xs utilities on the same element. */
+@media (max-width: 767px) {
+  input:not([type="range"]):not([type="checkbox"]):not([type="radio"]):not([type="color"]),
+  select,
+  textarea {
+    font-size: 16px;
+  }
+}
+
+/* finger-sized controls on touch screens (Apple's guideline is 44 pt; at least 40 px here) */
+@media (pointer: coarse) {
+  .btn {
+    min-height: 40px;
+  }
+  .btn-sm {
+    min-height: 40px;
+    min-width: 40px;
+    justify-content: center;
+  }
+  .input,
+  .select {
+    min-height: 40px;
+  }
+  input[type="range"] {
+    min-height: 32px;
+  }
+}

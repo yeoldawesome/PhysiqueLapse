@@ -1,0 +1,253 @@
+{
+ "cases": {
+  "long": "date,metric,value,note\n2024-01-01,Weight,182.4,morning fasted\n2024-01-08,Weight,181.0,\n2024-01-01,Body fat,15.2,\n2024-01-15,Waist,33.5,at navel\n",
+  "wide": "date,Weight,Body fat,Waist,note\n2024-01-01,182.4,15.2,33.5,morning fasted\n2024-01-08,181.0,,,\n2024-01-15,180.2,14.8,33.1,\n",
+  "semicolon": "\ufeffdate;Weight (lb);Waist (in)\n2024-01-01;182,4;33\n01/02/2024;181.5 lb;\n2024.01.03;x;32\n",
+  "tab": "Date\tMetric\tValue\tNote\n2024-01-01\tWeight\t80 kg\tmorning\n2024-13-01\tWeight\t80\t\n2024-01-02\t\t80\t\n2024-01-03\tWeight\tabc\t\n2024-01-04\tWeight\n\n15.01.2024\tBody fat\t15%\t\n",
+  "quoted": "date,metric,value,note\n2024-01-01,Weight,\"182.4\",\"said \"\"hi\"\", ok\"\n1/5/24,Weight,181,\n2024-01-06 07:30,Weight,180,\n2024-01-07T07:30:00,Weight,179,\n",
+  "nodate": "day,weight\n2024-01-01,180\n",
+  "empty": "",
+  "crlf": "date,Weight,note\r\n2024-02-01,170,\"multi\r\nline\"\r\n2024-02-02,,\r\n"
+ },
+ "expected": {
+  "long": {
+   "format": "long",
+   "rows": 4,
+   "preview": [
+    {
+     "line": 2,
+     "date": "2024-01-01",
+     "metric": "Weight",
+     "value": 182.4,
+     "note": "morning fasted"
+    },
+    {
+     "line": 3,
+     "date": "2024-01-08",
+     "metric": "Weight",
+     "value": 181.0,
+     "note": null
+    },
+    {
+     "line": 4,
+     "date": "2024-01-01",
+     "metric": "Body fat",
+     "value": 15.2,
+     "note": null
+    },
+    {
+     "line": 5,
+     "date": "2024-01-15",
+     "metric": "Waist",
+     "value": 33.5,
+     "note": "at navel"
+    }
+   ],
+   "errors": [],
+   "error_count": 0,
+   "new_metrics": [],
+   "inserted": 0,
+   "updated": 0
+  },
+  "wide": {
+   "format": "wide",
+   "rows": 7,
+   "preview": [
+    {
+     "line": 2,
+     "date": "2024-01-01",
+     "metric": "Weight",
+     "value": 182.4,
+     "note": "morning fasted"
+    },
+    {
+     "line": 2,
+     "date": "2024-01-01",
+     "metric": "Body fat",
+     "value": 15.2,
+     "note": "morning fasted"
+    },
+    {
+     "line": 2,
+     "date": "2024-01-01",
+     "metric": "Waist",
+     "value": 33.5,
+     "note": "morning fasted"
+    },
+    {
+     "line": 3,
+     "date": "2024-01-08",
+     "metric": "Weight",
+     "value": 181.0,
+     "note": null
+    },
+    {
+     "line": 4,
+     "date": "2024-01-15",
+     "metric": "Weight",
+     "value": 180.2,
+     "note": null
+    },
+    {
+     "line": 4,
+     "date": "2024-01-15",
+     "metric": "Body fat",
+     "value": 14.8,
+     "note": null
+    },
+    {
+     "line": 4,
+     "date": "2024-01-15",
+     "metric": "Waist",
+     "value": 33.1,
+     "note": null
+    }
+   ],
+   "errors": [],
+   "error_count": 0,
+   "new_metrics": [],
+   "inserted": 0,
+   "updated": 0
+  },
+  "semicolon": {
+   "format": "wide",
+   "rows": 3,
+   "preview": [
+    {
+     "line": 2,
+     "date": "2024-01-01",
+     "metric": "Weight (lb)",
+     "value": 182.4,
+     "note": null
+    },
+    {
+     "line": 2,
+     "date": "2024-01-01",
+     "metric": "Waist (in)",
+     "value": 33.0,
+     "note": null
+    },
+    {
+     "line": 3,
+     "date": "2024-01-02",
+     "metric": "Weight (lb)",
+     "value": 181.5,
+     "note": null
+    }
+   ],
+   "errors": [
+    {
+     "line": 4,
+     "error": "bad date '2024.01.03'",
+     "raw": "2024.01.03,x,32"
+    }
+   ],
+   "error_count": 1,
+   "new_metrics": [],
+   "inserted": 0,
+   "updated": 0
+  },
+  "tab": {
+   "format": "unknown",
+   "rows": 0,
+   "preview": [],
+   "errors": [
+    {
+     "line": 1,
+     "error": "header needs a 'date' column"
+    }
+   ],
+   "error_count": 1,
+   "new_metrics": [],
+   "inserted": 0,
+   "updated": 0
+  },
+  "quoted": {
+   "format": "long",
+   "rows": 4,
+   "preview": [
+    {
+     "line": 2,
+     "date": "2024-01-01",
+     "metric": "Weight",
+     "value": 182.4,
+     "note": "said \"hi\", ok"
+    },
+    {
+     "line": 3,
+     "date": "2024-01-05",
+     "metric": "Weight",
+     "value": 181.0,
+     "note": null
+    },
+    {
+     "line": 4,
+     "date": "2024-01-06",
+     "metric": "Weight",
+     "value": 180.0,
+     "note": null
+    },
+    {
+     "line": 5,
+     "date": "2024-01-07",
+     "metric": "Weight",
+     "value": 179.0,
+     "note": null
+    }
+   ],
+   "errors": [],
+   "error_count": 0,
+   "new_metrics": [],
+   "inserted": 0,
+   "updated": 0
+  },
+  "nodate": {
+   "format": "unknown",
+   "rows": 0,
+   "preview": [],
+   "errors": [
+    {
+     "line": 1,
+     "error": "header needs a 'date' column"
+    }
+   ],
+   "error_count": 1,
+   "new_metrics": [],
+   "inserted": 0,
+   "updated": 0
+  },
+  "empty": {
+   "format": "unknown",
+   "rows": 0,
+   "preview": [],
+   "errors": [
+    {
+     "line": 1,
+     "error": "empty file"
+    }
+   ],
+   "error_count": 1,
+   "new_metrics": [],
+   "inserted": 0,
+   "updated": 0
+  },
+  "crlf": {
+   "format": "wide",
+   "rows": 1,
+   "preview": [
+    {
+     "line": 2,
+     "date": "2024-02-01",
+     "metric": "Weight",
+     "value": 170.0,
+     "note": "multi\r\nline"
+    }
+   ],
+   "errors": [],
+   "error_count": 0,
+   "new_metrics": [],
+   "inserted": 0,
+   "updated": 0
+  }
+ }
+}

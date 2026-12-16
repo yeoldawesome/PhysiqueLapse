@@ -4,6 +4,10 @@ import { FolderOpen, ImagePlus, Upload } from "lucide-react";
 import { filesFromDrop, filesFromInput, isImageName, isVideoName, uploadFiles, type PickedFile, type UploadProgress } from "../lib/upload";
 import { toast } from "../lib/toast";
 import { fmtBytes } from "../lib/format";
+import { IS_WEB } from "../api/client";
+
+/** iPhone / iPad: no folder picking (webkitdirectory) in Safari. */
+const IOS = typeof navigator !== "undefined" && (/iPad|iPhone|iPod/.test(navigator.userAgent) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1));
 
 export default function Uploader() {
   const qc = useQueryClient();
@@ -52,8 +56,10 @@ export default function Uploader() {
     <div className="card p-4">
       <div className="mb-3 flex items-center gap-2">
         <Upload size={16} className="text-accent" />
-        <h2 className="font-medium">Upload from this browser</h2>
-        <span className="text-xs text-muted">JPG · PNG · HEIC · WEBP · big batches resume if the connection drops</span>
+        <h2 className="font-medium">{IS_WEB ? "Add photos" : "Upload from this browser"}</h2>
+        <span className="text-xs text-muted">
+          {IS_WEB ? "JPG · PNG · HEIC · WEBP · photos stay on this device" : "JPG · PNG · HEIC · WEBP · big batches resume if the connection drops"}
+        </span>
       </div>
       <div
         className={`flex flex-col items-center justify-center gap-2 rounded-lg border-2 border-dashed px-4 py-8 text-center transition-colors ${
@@ -71,20 +77,25 @@ export default function Uploader() {
         }}
       >
         <ImagePlus size={28} className="text-muted" />
-        <div className="text-sm">Drop photos or folders here, or pick from your camera roll</div>
+        <div className="text-sm">
+          {IS_WEB && IOS ? "Pick photos from your library or Files" : "Drop photos or folders here, or pick from your camera roll"}
+        </div>
+        {IS_WEB && IOS && <div className="text-xs text-muted">In the Photos picker you can select many photos at once (tap and drag across them).</div>}
         <div className="flex gap-2">
-          <button className="btn btn-sm" onClick={() => fileInput.current?.click()} disabled={busy}>
-            Choose files
+          <button className={`btn btn-sm ${IS_WEB ? "btn-primary" : ""}`} onClick={() => fileInput.current?.click()} disabled={busy}>
+            {IS_WEB ? "Choose photos" : "Choose files"}
           </button>
-          <button className="btn btn-sm" onClick={() => dirInput.current?.click()} disabled={busy}>
-            <FolderOpen size={14} /> Choose folder
-          </button>
+          {!(IS_WEB && IOS) && (
+            <button className="btn btn-sm" onClick={() => dirInput.current?.click()} disabled={busy}>
+              <FolderOpen size={14} /> Choose folder
+            </button>
+          )}
         </div>
         <input
           ref={fileInput}
           type="file"
           multiple
-          accept="image/*,.heic,.heif"
+          accept={IS_WEB ? "image/*" : "image/*,.heic,.heif"}
           className="hidden"
           onChange={(e) => {
             add(filesFromInput(e.target.files));
@@ -113,7 +124,7 @@ export default function Uploader() {
           {videos > 0 && <span className="text-muted">{videos} videos skipped</span>}
           {other > 0 && <span className="text-muted">{other} other files skipped</span>}
           <button className="btn btn-primary ml-auto" disabled={images.length === 0 || busy} onClick={start}>
-            <Upload size={14} /> Upload {images.length} images
+            <Upload size={14} /> {IS_WEB ? "Import" : "Upload"} {images.length} images
           </button>
           <button className="btn btn-ghost" disabled={busy} onClick={() => setPicked([])}>
             clear
@@ -125,9 +136,9 @@ export default function Uploader() {
         <div className="mt-3">
           <div className="mb-1 flex justify-between text-xs text-muted">
             <span>
-              {progress.phase === "staging" && `Uploading ${progress.sent}/${progress.total} files`}
+              {progress.phase === "staging" && `${IS_WEB ? "Adding" : "Uploading"} ${progress.sent}/${progress.total} files`}
               {progress.phase === "committing" && "Starting import…"}
-              {progress.phase === "done" && (progress.error ? <span className="text-warn">{progress.error}</span> : "Uploaded. Import running in the background.")}
+              {progress.phase === "done" && (progress.error ? <span className="text-warn">{progress.error}</span> : IS_WEB ? "Added. Import running in the background (keep this page open)." : "Uploaded. Import running in the background.")}
               {progress.phase === "error" && <span className="text-danger">{progress.error}</span>}
             </span>
             <span className="tabular-nums">{progress.bytesTotal > 0 ? `${Math.round((progress.bytesSent / progress.bytesTotal) * 100)}%` : ""}</span>

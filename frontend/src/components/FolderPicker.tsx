@@ -3,6 +3,7 @@ import { ArrowUp, Folder, HardDrive } from "lucide-react";
 import { browse } from "../api/queries";
 import type { Browse } from "../api/types";
 import { Modal, Spinner } from "./ui";
+import { IS_WEB } from "../api/client";
 
 export default function FolderPicker({
   open,
@@ -38,6 +39,9 @@ export default function FolderPicker({
     if (open) load(initial);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open]);
+
+  // the web app can't read folders on disk (files are picked in the browser instead)
+  if (IS_WEB) return null;
 
   const join = (base: string, name: string) => (base.endsWith("\\") || base.endsWith("/") ? base + name : base + (base.includes("\\") ? "\\" : "/") + name);
 

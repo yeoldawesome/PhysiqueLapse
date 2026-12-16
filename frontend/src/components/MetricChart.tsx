@@ -112,11 +112,18 @@ export default function MetricChart({
         width={w}
         height={height}
         className="block"
-        onMouseMove={(e) => {
+        onPointerMove={(e) => {
           const r = (e.currentTarget as SVGSVGElement).getBoundingClientRect();
           setHover(nearestIdx(e.clientX - r.left));
         }}
-        onMouseLeave={() => setHover(null)}
+        onPointerDown={(e) => {
+          // touch: a tap shows the value under the finger
+          const r = (e.currentTarget as SVGSVGElement).getBoundingClientRect();
+          setHover(nearestIdx(e.clientX - r.left));
+        }}
+        onPointerLeave={(e) => {
+          if (e.pointerType === "mouse") setHover(null);
+        }}
         onClick={(e) => {
           if (!onPick && !onPickIndex) return;
           const r = (e.currentTarget as SVGSVGElement).getBoundingClientRect();

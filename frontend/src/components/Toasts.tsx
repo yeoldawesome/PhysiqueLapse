@@ -5,7 +5,7 @@ export default function Toasts() {
   const toasts = useToasts();
   if (toasts.length === 0) return null;
   return (
-    <div className="pointer-events-none fixed left-1/2 top-3 z-[60] flex -translate-x-1/2 flex-col gap-2">
+    <div className="pointer-events-none fixed left-1/2 top-[calc(0.75rem+env(safe-area-inset-top))] z-[60] flex w-[calc(100%-1.5rem)] -translate-x-1/2 flex-col gap-2 md:w-auto">
       {toasts.map((t) => (
         <div
           key={t.id}

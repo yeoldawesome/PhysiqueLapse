@@ -203,7 +203,7 @@ export default function PoseTeaching() {
                             </div>
                           )}
                           <button
-                            className="absolute right-0.5 top-0.5 hidden rounded bg-black/70 p-0.5 text-white group-hover:block"
+                            className="absolute right-0.5 top-0.5 hidden rounded bg-black/70 p-0.5 text-white group-hover:block pointer-coarse:block pointer-coarse:p-1.5"
                             title={e.kind === "photo" ? "remove this example (the photo goes back to automatic)" : "delete this uploaded example"}
                             onClick={() => {
                               hide(`${e.kind}-${e.id}`);
