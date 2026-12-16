@@ -26,3 +26,6 @@ packaging/out/
 # CLIP exported to ONNX for the desktop build (build.ps1)
 packaging/clip_onnx/
 packaging/clip-check.log
+frontend/dist-web/
+frontend/test-results/
+frontend/playwright-report/

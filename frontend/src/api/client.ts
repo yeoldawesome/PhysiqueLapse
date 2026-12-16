@@ -1,3 +1,16 @@
+/** True in the GitHub Pages build (everything runs in the browser, see src/web/). */
+export const IS_WEB = import.meta.env.VITE_TARGET === "web";
+
+/** URL of an API resource for <img src>, links and raw fetches: "/api/x" (desktop) or "/<base>/api/x" (web). */
+export const apiUrl = (p: string) => `${import.meta.env.BASE_URL.replace(/\/?$/, "/")}api${p.startsWith("/") ? p : `/${p}`}`;
+
+/** Web build: answer in the page (no network). Returns a fetch Response. */
+async function webFetch(method: string, url: string, headers: Headers, body: unknown): Promise<Response> {
+  const { handle } = await import("../web/router");
+  const r = await handle(method, url, headers, body ?? null);
+  return new Response(r.status === 204 ? null : r.body, { status: r.status, headers: r.headers });
+}
+
 export class ApiError extends Error {
   status: number;
   detail: string;
@@ -32,7 +45,9 @@ export async function api<T>(
     headers.set("Content-Type", "application/json");
     body = JSON.stringify(json);
   }
-  const res = await fetch(`/api${path}${qs(params)}`, { ...rest, headers, body });
+  const res = IS_WEB
+    ? await webFetch(rest.method ?? "GET", `${path}${qs(params)}`, headers, json !== undefined ? json : body)
+    : await fetch(`/api${path}${qs(params)}`, { ...rest, headers, body });
   if (!res.ok) {
     let detail = res.statusText;
     try {

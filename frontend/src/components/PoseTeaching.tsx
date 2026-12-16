@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useLocation, useNavigate } from "react-router";
 import { AlertTriangle, Plus, RefreshCw, Upload, X } from "lucide-react";
-import { api, del, get } from "../api/client";
+import { api, del, get, apiUrl } from "../api/client";
 import { keys, useCategories, useCategoryMutations, usePatchPhoto, useRunJob } from "../api/queries";
 import { toast } from "../lib/toast";
 import { ConfirmButton, Spinner } from "./ui";
@@ -192,7 +192,7 @@ export default function PoseTeaching() {
                           {e.kind === "photo" ? (
                             <Link to={`/library?photo=${e.id}`}>{img}</Link>
                           ) : (
-                            <a href={`/api/poses/examples/${e.id}/image`} target="_blank" rel="noreferrer">
+                            <a href={apiUrl(`/poses/examples/${e.id}/image`)} target="_blank" rel="noreferrer">
                               {img}
                             </a>
                           )}

@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link, useNavigate, useParams } from "react-router";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { ArrowLeft, ChevronLeft, ChevronRight, RotateCcw, RotateCw, Save, Undo2 } from "lucide-react";
-import { del, get, put } from "../api/client";
+import { del, get, put, apiUrl } from "../api/client";
 import type { AlignmentInfo, Page, Photo } from "../api/types";
 import { Empty, PageHeader, Spinner, Toggle } from "../components/ui";
 import { toast } from "../lib/toast";
@@ -295,7 +295,7 @@ export default function Editor() {
           >
             <div className="absolute left-0 top-0 origin-top-left" style={{ width: ctx.canvas_w, height: ctx.canvas_h, transform: `scale(${k})` }}>
               <img
-                src={`/api/photos/${id}/preview`}
+                src={apiUrl(`/photos/${id}/preview`)}
                 alt=""
                 draggable={false}
                 className="absolute left-0 top-0 max-w-none origin-top-left select-none"

@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Ruler, RefreshCw } from "lucide-react";
-import { get, post } from "../api/client";
+import { get, post, apiUrl } from "../api/client";
 import type { Job } from "../api/types";
 import MetricChart from "./MetricChart";
 import { Empty, Modal, Spinner } from "./ui";
@@ -143,7 +143,7 @@ export function MeasureOverlayModal({ photoId, onClose }: { photoId: number | nu
     <Modal open={photoId != null} onClose={onClose} title="How this photo was measured" width="max-w-4xl">
       {photoId != null && (
         <div className="flex flex-col gap-3 md:flex-row">
-          <img src={`/api/photos/${photoId}/measure-overlay?t=${Date.now()}`} alt="" className="max-h-[70vh] rounded object-contain md:w-2/3" />
+          <img src={apiUrl(`/photos/${photoId}/measure-overlay?t=${Date.now()}`)} alt="" className="max-h-[70vh] rounded object-contain md:w-2/3" />
           <div className="flex-1 text-sm">
             <p className="mb-2 text-xs text-muted">Blue is the detected body outline. Green lines were used; red ones were rejected (reason below).</p>
             {q.data?.reason && <div className="text-warn">{q.data.reason}</div>}

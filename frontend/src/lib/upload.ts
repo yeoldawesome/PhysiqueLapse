@@ -1,4 +1,4 @@
-import { ApiError, get, post } from "../api/client";
+import { ApiError, get, post, apiUrl } from "../api/client";
 import type { ImportSession, Job } from "../api/types";
 
 export interface PickedFile {
@@ -130,7 +130,7 @@ async function openSession(): Promise<number> {
 }
 
 async function putChunk(sid: number, item: UploadItem, blob: Blob, signal?: AbortSignal): Promise<UploadItem> {
-  const res = await fetch(`/api/imports/upload-session/${sid}/files/${item.id}?offset=${item.received}`, {
+  const res = await fetch(apiUrl(`/imports/upload-session/${sid}/files/${item.id}?offset=${item.received}`), {
     method: "PUT",
     body: blob,
     headers: { "Content-Type": "application/octet-stream" },

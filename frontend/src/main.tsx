@@ -23,7 +23,8 @@ const queryClient = new QueryClient({
   },
 });
 
-const router = createBrowserRouter([
+const router = createBrowserRouter(
+  [
   {
     path: "/",
     element: <App />,
@@ -42,12 +43,31 @@ const router = createBrowserRouter([
       { path: "settings", element: <Settings /> },
     ],
   },
-]);
-
-ReactDOM.createRoot(document.getElementById("root")!).render(
-  <React.StrictMode>
-    <QueryClientProvider client={queryClient}>
-      <RouterProvider router={router} />
-    </QueryClientProvider>
-  </React.StrictMode>,
+  ],
+  { basename: import.meta.env.BASE_URL.replace(/\/$/, "") || "/" },
 );
+
+function render() {
+  ReactDOM.createRoot(document.getElementById("root")!).render(
+    <React.StrictMode>
+      <QueryClientProvider client={queryClient}>
+        <RouterProvider router={router} />
+      </QueryClientProvider>
+    </React.StrictMode>,
+  );
+}
+
+if (import.meta.env.VITE_TARGET === "web") {
+  // GitHub Pages build: start the in-browser backend first (database, routes, jobs, service worker)
+  const root = document.getElementById("root")!;
+  root.innerHTML = '<div style="display:grid;place-items:center;height:100%;color:#a1a1aa;font:14px system-ui">Opening your library…</div>';
+  import("./web")
+    .then((m) => m.boot())
+    .then(render)
+    .catch((e) => {
+      console.error(e);
+      root.innerHTML = `<div style="padding:24px;color:#f87171;font:14px system-ui">PhysiqueLapse could not start: ${String(e?.message ?? e)}</div>`;
+    });
+} else {
+  render();
+}

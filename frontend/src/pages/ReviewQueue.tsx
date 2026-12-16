@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Check, Undo2, X, ZoomIn } from "lucide-react";
-import { get, post } from "../api/client";
+import { get, post, apiUrl } from "../api/client";
 import type { Candidate, Page } from "../api/types";
 import { ConfirmButton, Empty, Modal, PageHeader, Spinner } from "../components/ui";
 import { useShortcuts } from "../lib/keyboard";
@@ -234,7 +234,7 @@ export default function ReviewQueue() {
       <Modal open={zoom && !!cur} onClose={() => setZoom(false)} width="max-w-3xl">
         {cur && (
           <div className="flex flex-col gap-2">
-            <img src={`/api/imports/candidates/${cur.id}/thumb`} alt="" className="max-h-[75vh] w-full object-contain" />
+            <img src={apiUrl(`/imports/candidates/${cur.id}/thumb`)} alt="" className="max-h-[75vh] w-full object-contain" />
             <div className="flex items-center gap-2 text-sm">
               <span className="truncate text-muted">{cur.file_name}</span>
               <button className="btn btn-danger ml-auto" onClick={() => decide(cur, "reject")}>

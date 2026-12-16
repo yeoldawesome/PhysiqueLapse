@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { Link } from "react-router";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { FileArchive, FolderSearch, Ghost, Play, ScanSearch, Trash2, Upload, X } from "lucide-react";
-import { del, get, post } from "../api/client";
+import { del, get, post, apiUrl } from "../api/client";
 import type { ImportSession, Job, SnapScan } from "../api/types";
 import { useImports } from "../api/queries";
 import FolderPicker from "./FolderPicker";
@@ -173,7 +173,7 @@ export default function SnapchatImport() {
     for (const f of zips) {
       setUploads((u) => u.map((x) => (x.name === f.name && x.state === "waiting" ? { ...x, state: "uploading" } : x)));
       try {
-        await putFile(`/api/snapchat/zip-session/${id}/upload?name=${encodeURIComponent(f.name)}`, f, (sent) =>
+        await putFile(apiUrl(`/snapchat/zip-session/${id}/upload?name=${encodeURIComponent(f.name)}`), f, (sent) =>
           setUploads((u) => u.map((x) => (x.name === f.name && x.state === "uploading" ? { ...x, sent } : x))),
         );
         setUploads((u) => u.map((x) => (x.name === f.name && x.state === "uploading" ? { ...x, sent: f.size, state: "done" } : x)));

@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Download, FileUp, Plus, Trash2 } from "lucide-react";
-import { del, get, patch, post } from "../api/client";
+import { del, get, patch, post, apiUrl } from "../api/client";
 import type { Metric, MetricEntry } from "../api/types";
 import MetricChart from "../components/MetricChart";
 import PhotoMeasurements from "../components/PhotoMeasurements";
@@ -72,7 +72,7 @@ function CsvImport({ open, onClose, onDone }: { open: boolean; onClose: () => vo
     try {
       const fd = new FormData();
       fd.append("file", f);
-      const res = await fetch(`/api/metrics/import-csv?dry_run=${dry}`, { method: "POST", body: fd });
+      const res = await fetch(apiUrl(`/metrics/import-csv?dry_run=${dry}`), { method: "POST", body: fd });
       const data = await res.json();
       if (!res.ok) throw new Error(data.detail ?? res.statusText);
       if (dry) setPreview(data);
@@ -114,10 +114,10 @@ function CsvImport({ open, onClose, onDone }: { open: boolean; onClose: () => vo
           }}
         />
         <span className="text-sm">{file?.name}</span>
-        <a className="btn btn-ghost btn-sm ml-auto" href="/api/metrics/sample-csv?format=long">
+        <a className="btn btn-ghost btn-sm ml-auto" href={apiUrl("/metrics/sample-csv?format=long")}>
           <Download size={13} /> sample (long)
         </a>
-        <a className="btn btn-ghost btn-sm" href="/api/metrics/sample-csv?format=wide">
+        <a className="btn btn-ghost btn-sm" href={apiUrl("/metrics/sample-csv?format=wide")}>
           <Download size={13} /> sample (wide)
         </a>
       </div>

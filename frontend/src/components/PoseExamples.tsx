@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { apiUrl } from "../api/client";
 import { ChevronDown, ChevronRight } from "lucide-react";
 import type { Category } from "../api/types";
 
@@ -50,7 +51,7 @@ export default function PoseExamples({
               onClick={() => onPick(c.id)}
               title={selectedCount ? `move to ${c.name}` : c.name}
             >
-              <img src={`/api/photos/${c.reference_photo_id}/thumb`} alt="" className="aspect-[4/5] w-full rounded object-cover" draggable={false} />
+              <img src={apiUrl(`/photos/${c.reference_photo_id}/thumb`)} alt="" className="aspect-[4/5] w-full rounded object-cover" draggable={false} />
               <span className="line-clamp-2 text-[11px] leading-tight">{c.name}</span>
             </button>
           ))}
