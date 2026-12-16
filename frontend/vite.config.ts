@@ -50,9 +50,11 @@ function webFinish(outDir: string): Plugin {
 
 export default defineConfig(({ mode }) => {
   const web = mode === "web";
+  // PL_OUT_DIR / PL_PORT: build and preview a second copy side by side (benchmarks); default dist-web
+  const webOut = process.env.PL_OUT_DIR || "dist-web";
   return {
     base: web ? process.env.PL_BASE || "/PhysiqueLapse/" : "/",
-    plugins: [react(), tailwindcss(), ...(web ? [webFinish(fileURLToPath(new URL("./dist-web", import.meta.url)))] : [])],
+    plugins: [react(), tailwindcss(), ...(web ? [webFinish(fileURLToPath(new URL(`./${webOut}`, import.meta.url)))] : [])],
     define: web ? { "import.meta.env.VITE_TARGET": JSON.stringify("web") } : {},
     optimizeDeps: { exclude: ["onnxruntime-web"] },
     server: {
@@ -61,9 +63,9 @@ export default defineConfig(({ mode }) => {
       strictPort: true,
       proxy: web ? undefined : { "/api": { target: "http://127.0.0.1:8000", changeOrigin: false } },
     },
-    preview: { host: "127.0.0.1", port: 4174, strictPort: true },
+    preview: { host: "127.0.0.1", port: Number(process.env.PL_PORT) || 4174, strictPort: true },
     build: {
-      outDir: web ? "dist-web" : "dist",
+      outDir: web ? webOut : "dist",
       emptyOutDir: true,
       sourcemap: false,
       chunkSizeWarningLimit: 4000,

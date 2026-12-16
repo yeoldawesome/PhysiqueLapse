@@ -119,6 +119,7 @@ if (MODE === "upload") {
 } else if (MODE === "snapchat") {
   const zip = buildSnapZip();
   await page.locator('input[type=file][accept=".zip,application/zip"]').first().setInputFiles(zip);
+  await page.getByRole("button", { name: /Upload and process everything/ }).click({ timeout: 60_000 });
 } else throw new Error(`unknown --mode ${MODE}`);
 
 // ---------------------------------------------------------------- watch jobs until idle
