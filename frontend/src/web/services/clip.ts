@@ -15,6 +15,7 @@
 import type * as OrtNS from "onnxruntime-web";
 import { gunzipSync, strFromU8 } from "fflate";
 import { crop, pyRound, resizePIL, toCHW, type Raster } from "./raster";
+import { timed, perfAdd } from "../perf";
 
 type Ort = typeof OrtNS;
 
@@ -336,7 +337,8 @@ export async function positiveProbability(images: Raster[], positive: string[], 
   if (!images.length || !pos.length) return images.map(() => 0);
   const text = await textFeatures([...pos, ...neg]);
   const cfg = await clipConfig();
-  const feats = await imageFeatures(images);
+  const feats = await timed("clip.image", () => imageFeatures(images));
+  perfAdd("clip.images", 0, images.length);
   return feats.map((f) => positiveShare(f, text, pos.length, cfg.logit_scale ?? 100));
 }
 

@@ -32,3 +32,5 @@ frontend/playwright-report/
 frontend/public/mediapipe/
 frontend/public/ort/
 frontend/public/models/
+frontend/dist-bench-*/
+frontend/bench-results/

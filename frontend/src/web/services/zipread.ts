@@ -5,6 +5,7 @@
  * entries (fflate). Works in browsers and in Node (Blob).
  */
 import { Inflate, inflateSync } from "fflate";
+import { timed } from "../perf";
 
 export interface ZipEntry {
   name: string;
@@ -136,7 +137,7 @@ export class ZipReader {
     if (e.method !== 8) throw new Error(`${e.name}: unsupported compression method ${e.method}`);
     if (e.compressedSize <= 16 << 20) {
       const comp = await bytesOf(this.blob, start, start + e.compressedSize);
-      const out = inflateSync(comp, e.size ? { out: new Uint8Array(e.size) } : undefined);
+      const out = timed("inflate", () => inflateSync(comp, e.size ? { out: new Uint8Array(e.size) } : undefined));
       if (out.length !== e.size) throw new Error(`${e.name}: uncompressed size does not match the ZIP directory`);
       return out;
     }

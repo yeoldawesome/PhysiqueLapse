@@ -9,6 +9,7 @@
  * store, read on demand, never held in memory.
  */
 import { openDB, type IDBPDatabase } from "idb";
+import { timed } from "./perf";
 
 // ----------------------------------------------------------------------------- row types
 
@@ -492,16 +493,16 @@ export const db = new Database();
  */
 export const blobs = {
   async get(key: string): Promise<Blob | undefined> {
-    return (await db.raw.get("blobs", key)) as Blob | undefined;
+    return (await timed("idb.get", () => db.raw.get("blobs", key))) as Blob | undefined;
   },
   async put(key: string, blob: Blob): Promise<void> {
-    await db.raw.put("blobs", blob, key);
+    await timed("idb.put", () => db.raw.put("blobs", blob, key));
   },
   async putMany(entries: [string, Blob][]): Promise<void> {
     if (!entries.length) return;
     const tx = db.raw.transaction("blobs", "readwrite");
     for (const [key, blob] of entries) void tx.store.put(blob, key);
-    await tx.done;
+    await timed("idb.putMany", () => tx.done);
   },
   async has(key: string): Promise<boolean> {
     return (await db.raw.getKey("blobs", key)) !== undefined;

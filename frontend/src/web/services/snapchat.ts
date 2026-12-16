@@ -22,6 +22,7 @@ import * as PF from "./physique_filter";
 import { detectPoses } from "./pose";
 import { fromImageData } from "./raster";
 import { dosTimeMs, ZipReader, type ZipEntry } from "./zipread";
+import { timed } from "../perf";
 
 export const META_NAMES = new Set(["memories_history.json"]);
 export const FINAL = ["accepted", "rejected", "auto_reject", "duplicate", "deleted", "error"];
@@ -286,7 +287,8 @@ export function matchMetadata(entries: MetaEntry[], files: SnapFile[]): Map<stri
 let promptNote = "";
 
 /** CLIP + pose scores for a batch of pending candidates (snapchat._score_batch). */
-export async function scoreBatch(cands: ImportCandidateRow[], settings: AppSettings): Promise<void> {
+export const scoreBatch = (cands: ImportCandidateRow[], settings: AppSettings): Promise<void> => timed("filter.scoreBatch", () => scoreBatchRaw(cands, settings));
+async function scoreBatchRaw(cands: ImportCandidateRow[], settings: AppSettings): Promise<void> {
   const imgs: { c: ImportCandidateRow; canvas: ReturnType<typeof resizeLongSide> }[] = [];
   for (const c of cands) {
     try {
@@ -319,7 +321,7 @@ export async function scoreBatch(cands: ImportCandidateRow[], settings: AppSetti
     c.clip_score = Math.round(clip * 10000) / 10000;
     let pose: number | null = null;
     if (clip >= settings.filter_pose_gate) {
-      const { poses } = await detectPoses(canvas as OffscreenCanvas | HTMLCanvasElement, { numPoses: 2 });
+      const { poses } = await timed("filter.pose", () => detectPoses(canvas as OffscreenCanvas | HTMLCanvasElement, { numPoses: 2 }));
       pose = PF.poseScore(poses, canvas.height);
     }
     c.pose_score = pose;

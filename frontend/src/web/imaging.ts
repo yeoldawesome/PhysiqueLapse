@@ -1,3 +1,4 @@
+import { timed } from "./perf";
 /**
  * Image helpers shared by every web job (the browser side of services/images.py + the cv2
  * warps). Everything works on canvases: decode once (EXIF orientation applied by the browser),
@@ -33,7 +34,8 @@ export function ctx2d(c: AnyCanvas): Ctx2D {
  * Decode an image file upright (EXIF orientation applied). Returns an ImageBitmap whose width/height
  * are the displayed size, like PIL's exif_transpose. HEIC works where the browser can decode it (Safari).
  */
-export async function decode(blob: Blob): Promise<ImageBitmap> {
+export const decode = (blob: Blob): Promise<ImageBitmap> => timed("decode", () => decodeRaw(blob));
+async function decodeRaw(blob: Blob): Promise<ImageBitmap> {
   try {
     return await createImageBitmap(blob, { imageOrientation: "from-image" });
   } catch (e) {
@@ -137,7 +139,8 @@ export function warpAffine(
   return out;
 }
 
-export async function toBlob(c: AnyCanvas, type = "image/jpeg", quality = 0.9): Promise<Blob> {
+export const toBlob = (c: AnyCanvas, type = "image/jpeg", quality = 0.9): Promise<Blob> => timed("encode", () => toBlobRaw(c, type, quality));
+async function toBlobRaw(c: AnyCanvas, type: string, quality: number): Promise<Blob> {
   if ("convertToBlob" in c) return c.convertToBlob({ type, quality });
   return new Promise((res, rej) => (c as HTMLCanvasElement).toBlob((b) => (b ? res(b) : rej(new Error("toBlob failed"))), type, quality));
 }
@@ -156,7 +159,8 @@ export function getImageData(src: Drawable): ImageData {
 }
 
 /** SHA-256 hex of a blob (the desktop's sha256_file). */
-export async function sha256Hex(blob: Blob): Promise<string> {
+export const sha256Hex = (blob: Blob): Promise<string> => timed("sha256", () => sha256Raw(blob));
+async function sha256Raw(blob: Blob): Promise<string> {
   const buf = await blob.arrayBuffer();
   const h = await crypto.subtle.digest("SHA-256", buf);
   return [...new Uint8Array(h)].map((b) => b.toString(16).padStart(2, "0")).join("");

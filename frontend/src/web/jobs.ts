@@ -13,6 +13,7 @@
  * While a job runs the screen is kept awake (Wake Lock API) when the browser allows it.
  */
 import { db, now, type JobRow } from "./db";
+import { timed } from "./perf";
 
 export class JobCancelled extends Error {
   constructor() {
@@ -210,7 +211,7 @@ async function run(jobId: number): Promise<void> {
   const t0 = performance.now();
   try {
     if (!h) throw new Error(`unknown job type ${row.type}`);
-    result = (await h.fn(ctx, params)) || {};
+    result = (await timed(`job:${row.type}`, () => h.fn(ctx, params))) || {};
   } catch (e) {
     if (e instanceof JobCancelled) status = "cancelled";
     else {

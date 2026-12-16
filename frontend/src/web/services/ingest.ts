@@ -15,6 +15,7 @@ import { enqueue, hasJob, registerJob, type ChainStep, type JobContext } from ".
 import { loadSettings, kvGet, kvSet, type AppSettings } from "../settings";
 import { readExif, resolveDate } from "./dates";
 import { PhashIndex, phashImage } from "./phash";
+import { timed } from "../perf";
 
 export const THUMB_LONG_SIDE = 400;
 export const PREVIEW_LONG_SIDE = 1600;
@@ -188,7 +189,7 @@ export async function ingestFile(file: Blob, opts: IngestOptions): Promise<Inges
   let sha: string;
   try {
     buf = await file.arrayBuffer();
-    sha = hexOf(await crypto.subtle.digest("SHA-256", buf));
+    sha = hexOf(await timed("sha256", () => crypto.subtle.digest("SHA-256", buf)));
   } catch (e) {
     return { status: "error", message: `cannot read: ${(e as Error).message}` };
   }
@@ -228,7 +229,7 @@ export async function ingestFile(file: Blob, opts: IngestOptions): Promise<Inges
   try {
     let ph: string | null = null;
     try {
-      ph = phashImage(bmp);
+      ph = timed("phash", () => phashImage(bmp));
     } catch {
       ph = null;
     }
@@ -246,7 +247,7 @@ export async function ingestFile(file: Blob, opts: IngestOptions): Promise<Inges
       }
     }
 
-    const exif = await readExif(buf);
+    const exif = await timed("exif", () => readExif(buf));
     const mtimeMs = opts.mtimeMs ?? ((file as File).lastModified || null);
     const dr = resolveDate({
       exif,
@@ -279,8 +280,8 @@ export async function ingestFile(file: Blob, opts: IngestOptions): Promise<Inges
     const pid = photo.id;
     try {
       const flatten = ALPHA_EXTS.has(storedExt);
-      const thumb = await toJpeg(rendition(bmp, THUMB_LONG_SIDE, flatten), 0.85);
-      const preview = await toJpeg(rendition(bmp, PREVIEW_LONG_SIDE, flatten), 0.9);
+      const thumb = await toJpeg(timed("resize", () => rendition(bmp, THUMB_LONG_SIDE, flatten)), 0.85);
+      const preview = await toJpeg(timed("resize", () => rendition(bmp, PREVIEW_LONG_SIDE, flatten)), 0.9);
       await blobs.put(`original/${pid}`, file);
       await blobs.put(`thumb/${pid}`, thumb);
       await blobs.put(`preview/${pid}`, preview);
