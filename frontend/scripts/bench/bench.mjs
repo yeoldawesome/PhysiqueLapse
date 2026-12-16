@@ -62,6 +62,7 @@ function buildSnapZip() {
 // ---------------------------------------------------------------- browser
 const mobile = !!args.mobile;
 const browser = await chromium.launch({
+  ...(args.channel ? { channel: args.channel } : {}), // --channel chrome: the installed Chrome (real WebGPU)
   headless: !args.headed,
   args: ["--enable-gpu", "--ignore-gpu-blocklist", "--enable-unsafe-webgpu", "--use-angle=d3d11"],
 });

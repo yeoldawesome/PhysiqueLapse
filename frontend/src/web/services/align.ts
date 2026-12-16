@@ -16,8 +16,10 @@ import { Transform, median, percentile, solveTwoPoint, wrap180 } from "./geom";
 import * as F from "./features";
 import { loadForPhoto, pointsDict, VIS, type PointsDict } from "./landmarks";
 import { decodePhoto } from "./pose";
+import { RenderPool } from "./render_pool";
+import { JOINT_FIT_WEIGHTS } from "./fit_weights";
 
-export { Transform, solveTwoPoint };
+export { Transform, solveTwoPoint, JOINT_FIT_WEIGHTS };
 
 type V2 = [number, number];
 export const BG_RGB: [number, number, number] = [24, 24, 27];
@@ -139,21 +141,6 @@ export const FIT_WEIGHTS: Record<string, number> = {
   right_hip: 1.5,
 };
 export const TORSO_POINTS = ["left_shoulder", "right_shoulder", "left_hip", "right_hip"];
-export const JOINT_FIT_WEIGHTS: Record<string, number> = {
-  nose: 0.5,
-  left_eye: 0.25,
-  right_eye: 0.25,
-  left_ear: 0.25,
-  right_ear: 0.25,
-  left_shoulder: 2.0,
-  right_shoulder: 2.0,
-  left_elbow: 1.5,
-  right_elbow: 1.5,
-  left_wrist: 1.0,
-  right_wrist: 1.0,
-  left_hip: 0.2,
-  right_hip: 0.2,
-};
 export const ARM_JOINTS = ["left_shoulder", "right_shoulder", "left_elbow", "right_elbow", "left_wrist", "right_wrist"];
 export const ALL_FIT_POINTS = [...new Set([...Object.keys(FIT_WEIGHTS), ...Object.keys(JOINT_FIT_WEIGHTS)])];
 
@@ -305,8 +292,24 @@ export function residuals(points: PointsDict, tr: Transform, target: Target, anc
 
 // ----------------------------------------------------------------------------- rendering
 
-/** Render the aligned frame (canvas_w x canvas_h JPEG, quality .92) and store it as aligned/{id}. */
-export async function renderAligned(photo: PhotoRow, tr: Transform, W: number, H: number): Promise<void> {
+/**
+ * Render the aligned frame (canvas_w x canvas_h JPEG, quality .92) and store it as aligned/{id}.
+ * With a render pool, decode + warp + encode run in a worker (same imaging code, same pixels); a
+ * frame the worker can't do is rendered here.
+ */
+export async function renderAligned(photo: PhotoRow, tr: Transform, W: number, H: number, pool?: RenderPool | null): Promise<void> {
+  if (pool) {
+    const orig = await blobs.get(`original/${photo.id}`);
+    if (orig) {
+      try {
+        const jpg = await pool.render({ blob: orig, M: tr.matrix(), flip: photo.flip_horizontal, W, H, bg: `rgb(${BG_RGB.join(",")})`, quality: 0.92 });
+        await blobs.put(`aligned/${photo.id}`, jpg);
+        return;
+      } catch {
+        /* fall through to the main-thread path (HEIC copies, odd files) */
+      }
+    }
+  }
   const bmp = await decodePhoto(photo.id);
   try {
     let M = tr.matrix();
@@ -457,7 +460,7 @@ export function computeTransform(photo: PhotoRow, cc: CategoryContext): { tr: Tr
 }
 
 /** Align one photo onto the reference of its pose (row in `alignments`, frame in blobs aligned/{id}). */
-export async function alignPhoto(photo: PhotoRow, cc: CategoryContext, opts: { keepManual?: boolean } = {}): Promise<AlignmentRow> {
+export async function alignPhoto(photo: PhotoRow, cc: CategoryContext, opts: { keepManual?: boolean; pool?: RenderPool | null } = {}): Promise<AlignmentRow> {
   const keepManual = opts.keepManual ?? true;
   const W = cc.settings.canvas_w;
   const H = cc.settings.canvas_h;
@@ -488,7 +491,7 @@ export async function alignPhoto(photo: PhotoRow, cc: CategoryContext, opts: { k
     resid = residuals(pts, tr, cc.target, cc.cat.anchor_mode).mean;
     jres = photo.id === cc.reference.id ? 0.0 : jointMatch(pts, tr, cc.target);
   }
-  await renderAligned(photo, tr, W, H);
+  await renderAligned(photo, tr, W, H, opts.pool);
   a.has_output = true;
   a.reference_photo_id = cc.reference.id;
   a.pose_category_id = cc.cat.id;
@@ -562,26 +565,49 @@ registerJob("align_photos", { lane: "cv", title: "Align photos" }, async (ctx, p
   }
   const total = plans.reduce((n, [, t]) => n + t.length, 0);
   ctx.progress(0, total, `Aligning ${total} photos`);
-  let i = 0;
+  // Frames render in workers (decode + warp + encode off the main thread) with a few photos in
+  // flight at once; the bookkeeping stays here. Without worker support one photo at a time.
+  const tasks: { cc: CategoryContext; cat: PoseCategoryRow; pid: number }[] = [];
   for (const [cId, todo] of plans) {
     const cat = db.get("categories", cId);
     if (!cat) continue;
     const cc = categoryContext(cat, settings);
-    for (const pid of todo) {
-      await ctx.checkCancelled();
-      const photo = db.get("photos", pid);
-      if (!photo) continue;
-      try {
-        await alignPhoto(photo, cc, { keepManual: !force });
-        doneTotal++;
-      } catch (e) {
-        console.warn(`align failed for ${pid}`, e);
-        errors.push(`photo ${pid}: ${(e as Error)?.message ?? e}`);
-      }
-      i++;
-      ctx.progress(i, total, `${cat.name}: ${i}/${total}`);
-    }
+    for (const pid of todo) tasks.push({ cc, cat, pid });
   }
+  const pool = tasks.length >= 4 ? RenderPool.create(RenderPool.defaultSize()) : null;
+  const lanes = pool ? pool.size + 1 : 1;
+  let i = 0;
+  let next = 0;
+  let stop = false;
+  let failure: unknown = null;
+  const lane = async () => {
+    while (!stop && next < tasks.length) {
+      const { cc, cat, pid } = tasks[next++];
+      try {
+        await ctx.checkCancelled();
+        const photo = db.get("photos", pid);
+        if (!photo) continue;
+        try {
+          await alignPhoto(photo, cc, { keepManual: !force, pool });
+          doneTotal++;
+        } catch (e) {
+          console.warn(`align failed for ${pid}`, e);
+          errors.push(`photo ${pid}: ${(e as Error)?.message ?? e}`);
+        }
+        i++;
+        ctx.progress(i, total, `${cat.name}: ${i}/${total}`);
+      } catch (e) {
+        stop = true;
+        failure ??= e; // cancelled
+      }
+    }
+  };
+  try {
+    await Promise.all(Array.from({ length: lanes }, lane));
+  } finally {
+    pool?.dispose();
+  }
+  if (failure) throw failure;
   let msg = `Aligned ${doneTotal} photos`;
   if (skippedCats.length) msg += `; skipped: ${skippedCats.join("; ")}`;
   if (errors.length) msg += `; ${errors.length} failed`;

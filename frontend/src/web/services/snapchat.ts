@@ -12,17 +12,13 @@
  * (sha256 ledger), CLIP + pose scoring, auto-accept -> ingestFile, the rest to the review queue.
  */
 import { blobs, db, now, type ImportCandidateRow, type ImportSessionRow } from "../db";
-import { decode, getImageData, isImageName, isVideoName, resizeLongSide, sha256Hex } from "../imaging";
+import { isImageName, isVideoName, sha256Hex, sha256HexBytes } from "../imaging";
 import { hasJob, JobCancelled, runInline, type JobContext } from "../jobs";
-import { DEFAULT_NEGATIVE_PROMPTS, DEFAULT_POSITIVE_PROMPTS, loadSettings, type AppSettings } from "../settings";
-import { positiveProbability, PromptsUnavailable } from "./clip";
+import { kvGet, kvSet, loadSettings, type AppSettings } from "../settings";
 import { utcToLocal } from "./dates";
 import { ingestFile, loadIngestIndex, processingChain } from "./ingest";
-import * as PF from "./physique_filter";
-import { detectPoses } from "./pose";
-import { fromImageData } from "./raster";
+import { closePrepared, filterNote, filterStream, FILTER_BATCH, preparePhoto, resetFilterNote, scorePrepared, type Prepared, type ScoreOut } from "./import_filter";
 import { dosTimeMs, ZipReader, type ZipEntry } from "./zipread";
-import { timed } from "../perf";
 
 export const META_NAMES = new Set(["memories_history.json"]);
 export const FINAL = ["accepted", "rejected", "auto_reject", "duplicate", "deleted", "error"];
@@ -110,8 +106,19 @@ function uniqueKey(dir: string, base: string, size: number, existing: Map<string
   }
 }
 
+/**
+ * What extraction learned about each staged photo while its bytes were in memory: sha256 and
+ * size, by blob key (kv, per session). Phase 1 uses it instead of reading every blob back to
+ * hash it, and a resumed unzip uses the sizes instead of loading every staged blob handle.
+ */
+export const stagedInfoKey = (sid: number) => `snapchat_staged/${sid}`;
+export type StagedInfo = Record<string, [sha: string, size: number]>;
+
 /** Sizes of the blobs already staged (resume). */
 async function stagedSizes(sid: number): Promise<Map<string, number>> {
+  const info = kvGet<StagedInfo>(stagedInfoKey(sid), {});
+  const keys = await blobs.keys(stagingPrefix(sid));
+  if (keys.every((k) => info[k])) return new Map(keys.map((k) => [k, info[k][1]]));
   return blobs.sizes(stagingPrefix(sid));
 }
 
@@ -147,9 +154,13 @@ export async function extractZip(
   ctx?: JobContext,
   onFile?: () => void,
   batch?: ExtractBatch,
+  staged?: StagedInfo,
+  onBatch?: () => void,
 ): Promise<void> {
   const writes = batch ?? { entries: [], bytes: 0 };
   const ownsBatch = batch === undefined;
+  // plan first (names, resume skips), then read the wanted entries with few, large blob reads
+  const jobs = new Map<ZipEntry, { kind: "image" | "meta" | "zip"; key: string | null; base: string }>();
   for (const info of await zip.entries()) {
     if (info.isDir) continue;
     if (ctx) await ctx.checkCancelled();
@@ -161,14 +172,7 @@ export async function extractZip(
       continue;
     }
     if (kind === "zip") {
-      if (depth >= 2) continue;
-      try {
-        const inner = new ZipReader(new Blob([(await zip.read(info)) as BlobPart]));
-        await extractZip(inner, sid, counts, existing, depth + 1, ctx, onFile, writes);
-      } catch (e) {
-        if (e instanceof JobCancelled || e instanceof ExtractStorageError) throw e;
-        bump(counts, "errors");
-      }
+      if (depth < 2) jobs.set(info, { kind, key: null, base: "" });
       continue;
     }
     const base = baseName(info.name);
@@ -178,27 +182,51 @@ export async function extractZip(
       bump(counts, "already_extracted");
       continue;
     }
-    const file = await readEntry(zip, info);
-    writes.entries.push([key, file]);
-    writes.bytes += file.size;
     existing.set(key, info.size);
-    bump(counts, kind === "image" ? "photos_extracted" : "metadata_files");
-    bump(counts, "bytes", info.size);
-    onFile?.();
-    if (writes.entries.length >= (MOBILE_PROFILE ? 8 : 25) || writes.bytes > (MOBILE_PROFILE ? 8e6 : 32e6)) await flushExtractBatch(writes);
+    jobs.set(info, { kind, key, base });
   }
+  const mobileRuns = MOBILE_PROFILE ? { maxRunBytes: 4 << 20 } : {};
+  await zip.readMany(
+    [...jobs.keys()],
+    async (info, data) => {
+      const job = jobs.get(info)!;
+      if (ctx) await ctx.checkCancelled();
+      if (job.kind === "zip") {
+        try {
+          const inner = new ZipReader(new Blob([data as BlobPart]));
+          await extractZip(inner, sid, counts, existing, depth + 1, ctx, onFile, writes, staged, onBatch);
+        } catch (e) {
+          if (e instanceof JobCancelled || e instanceof ExtractStorageError) throw e;
+          bump(counts, "errors");
+        }
+        return;
+      }
+      const key = job.key!;
+      // hash while the bytes are in memory: nothing reads this blob back just to hash it
+      if (staged) staged[key] = [await sha256HexBytes(data as BufferSource), info.size];
+      writes.entries.push([key, makeFile(data, job.base, info)]);
+      writes.bytes += data.length;
+      bump(counts, job.kind === "image" ? "photos_extracted" : "metadata_files");
+      bump(counts, "bytes", info.size);
+      onFile?.();
+      if (writes.entries.length >= (MOBILE_PROFILE ? 8 : 25) || writes.bytes > (MOBILE_PROFILE ? 8e6 : 32e6)) {
+        await flushExtractBatch(writes);
+        onBatch?.();
+      }
+    },
+    mobileRuns,
+  );
   if (ownsBatch) await flushExtractBatch(writes);
 }
 
-async function readEntry(zip: ZipReader, info: ZipEntry): Promise<Blob> {
-  const data = await zip.read(info);
+function makeFile(data: Uint8Array, name: string, info: ZipEntry): Blob {
   let lastModified: number | undefined;
   try {
     lastModified = dosTimeMs(info);
   } catch {
     lastModified = undefined;
   }
-  return typeof File !== "undefined" ? new File([data as BlobPart], baseName(info.name), { lastModified }) : new Blob([data as BlobPart]);
+  return typeof File !== "undefined" ? new File([data as BlobPart], name, { lastModified }) : new Blob([data as BlobPart]);
 }
 
 // ----------------------------------------------------------------------------- metadata / dates
@@ -284,51 +312,36 @@ export function matchMetadata(entries: MetaEntry[], files: SnapFile[]): Map<stri
 
 // ----------------------------------------------------------------------------- scoring
 
-let promptNote = "";
+/** Apply a filter result to a candidate row. */
+function applyScore(c: ImportCandidateRow, r: ScoreOut): void {
+  c.clip_score = Math.round(r.clip * 10000) / 10000;
+  c.pose_score = r.pose;
+  c.score = r.score;
+  c.decision = r.decision;
+  c.decided_by = "auto";
+  c.decided_at = now();
+}
 
-/** CLIP + pose scores for a batch of pending candidates (snapchat._score_batch). */
-export const scoreBatch = (cands: ImportCandidateRow[], settings: AppSettings): Promise<void> => timed("filter.scoreBatch", () => scoreBatchRaw(cands, settings));
-async function scoreBatchRaw(cands: ImportCandidateRow[], settings: AppSettings): Promise<void> {
-  const imgs: { c: ImportCandidateRow; canvas: ReturnType<typeof resizeLongSide> }[] = [];
-  for (const c of cands) {
-    try {
+/** CLIP + pose scores for a batch of pending candidates (snapchat._score_batch). One read + one decode per photo. */
+export async function scoreBatch(cands: ImportCandidateRow[], settings: AppSettings): Promise<void> {
+  const prepared: Prepared[] = await Promise.all(
+    cands.map(async (c) => {
       const blob = await blobs.get(c.file_path);
-      if (!blob) throw new Error("staged file is gone");
-      const bmp = await decode(blob);
-      try {
-        imgs.push({ c, canvas: resizeLongSide(bmp, 512) });
-      } finally {
-        bmp.close();
-      }
-    } catch (e) {
-      c.decision = "error";
-      c.error = `unreadable: ${(e as Error).message}`.slice(0, 300);
-    }
-  }
-  if (!imgs.length) return;
-  const rasters = imgs.map(({ canvas }) => fromImageData(getImageData(canvas)));
-  let clips: number[];
+      return blob ? preparePhoto(blob, { sha256: c.sha256 }) : ({ sha256: c.sha256, bytes: new ArrayBuffer(0), error: "staged file is gone" } as Prepared);
+    }),
+  );
   try {
-    clips = await positiveProbability(rasters, settings.clip_positive_prompts, settings.clip_negative_prompts);
-  } catch (e) {
-    if (!(e instanceof PromptsUnavailable)) throw e;
-    promptNote = " (your custom filter prompts need the text model, which this site does not have: default prompts used)";
-    clips = await positiveProbability(rasters, DEFAULT_POSITIVE_PROMPTS, DEFAULT_NEGATIVE_PROMPTS);
-  }
-  for (let i = 0; i < imgs.length; i++) {
-    const { c, canvas } = imgs[i];
-    const clip = clips[i];
-    c.clip_score = Math.round(clip * 10000) / 10000;
-    let pose: number | null = null;
-    if (clip >= settings.filter_pose_gate) {
-      const { poses } = await timed("filter.pose", () => detectPoses(canvas as OffscreenCanvas | HTMLCanvasElement, { numPoses: 2 }));
-      pose = PF.poseScore(poses, canvas.height);
-    }
-    c.pose_score = pose;
-    c.score = PF.combine(clip, pose, settings);
-    c.decision = PF.decide(c.score, settings);
-    c.decided_by = "auto";
-    c.decided_at = now();
+    const scores = await scorePrepared(prepared, settings);
+    cands.forEach((c, i) => {
+      const r = scores[i];
+      if (r) applyScore(c, r);
+      else {
+        c.decision = "error";
+        c.error = `unreadable: ${prepared[i].error ?? "unknown"}`.replace("unreadable: unreadable: ", "unreadable: ").slice(0, 300);
+      }
+    });
+  } finally {
+    prepared.forEach(closePrepared);
   }
 }
 
@@ -372,7 +385,7 @@ export async function runImport(ctx: JobContext, sid: number, deferCompletion = 
   sess.job_id = ctx.jobId;
   db.put("import_sessions", sess);
   ctx.message("Scanning export");
-  promptNote = "";
+  resetFilterNote();
   const { files, entries } = await scanStaged(sid);
   const matched = matchMetadata(entries, files);
   const counts: Record<string, number> = { ...(sess.counts ?? {}) };
@@ -391,14 +404,18 @@ export async function runImport(ctx: JobContext, sid: number, deferCompletion = 
   const candidatesBySha = new Map<string, ImportCandidateRow>();
   for (const c of db.all("candidates")) if (!candidatesBySha.has(c.sha256)) candidatesBySha.set(c.sha256, c);
   const imgs = files.filter((f) => f.kind === "image");
+  const stagedInfo = kvGet<StagedInfo>(stagedInfoKey(sid), {});
   ctx.progress(0, imgs.length, "Hashing files");
-  const hashBatchSize = 2;
+  const hashBatchSize = 4;
   for (let start = 0; start < imgs.length; start += hashBatchSize) {
     const batch = imgs.slice(start, start + hashBatchSize);
     const hashed = await Promise.all(
       batch.map(async (f) => {
         await ctx.checkCancelled();
         if (known.has(f.key)) return null;
+        // hashed while unzipping: no blob read at all
+        const pre = stagedInfo[f.key];
+        if (pre) return { file: f, sha: pre[0] };
         const blob = await blobs.get(f.key);
         return blob ? { file: f, sha: await sha256Hex(blob) } : null;
       }),
@@ -444,6 +461,7 @@ export async function runImport(ctx: JobContext, sid: number, deferCompletion = 
     if (done % 50 === 0 || done === imgs.length) ctx.progress(done, imgs.length, `Hashing files ${done}/${imgs.length}`);
   }
 
+  db.delete("kv", stagedInfoKey(sid)); // the hashes now live in the candidate rows
   // phase 2: score pending candidates in batches
   const pending = db.where("candidates", (c) => c.session_id === sid && c.decision === "pending").sort((a, b) => a.id - b.id);
   const total = pending.length;
@@ -452,45 +470,64 @@ export async function runImport(ctx: JobContext, sid: number, deferCompletion = 
   let accepted = 0;
   const importedIds: number[] = [];
   const t0 = Date.now();
-  const scoreBatchSize = MOBILE_PROFILE ? 8 : 32;
-  for (let i = 0; i < total; i += scoreBatchSize) {
-    await ctx.checkCancelled();
-    const batch = pending.slice(i, i + scoreBatchSize);
-    await scoreBatch(batch, settings);
-    for (const c of batch) db.put("candidates", c);
-    for (const c of batch) {
-      if (c.decision !== "auto_accept") continue;
-      const blob = await blobs.get(c.file_path);
-      if (!blob) continue;
-      const r = await ingestFile(blob, {
-        name: c.file_name,
-        source: "snapchat",
-        sourceRef: stagingPrefix(sid),
-        sessionId: sid,
-        fileKey: c.file_path,
-        snapchatDate: c.source_date,
-        snapchatConfidence: c.date_source === "snapchat_metadata" ? "high" : "medium",
-        index,
-        settings,
+  // pipelined: read+decode batch k+1 while batch k is scored; accepted photos are ingested from the
+  // same decode while batch k+1 is scored
+  let doneCount = 0;
+  await filterStream(pending, {
+    settings,
+    batchSize: FILTER_BATCH,
+    sha: (c) => c.sha256,
+    load: (c) => blobs.get(c.file_path),
+    checkCancelled: () => ctx.checkCancelled(),
+    consume: async (batch, prepared, scores) => {
+      batch.forEach((c, i) => {
+        const r = scores[i];
+        if (r) applyScore(c, r);
+        else {
+          c.decision = "error";
+          c.error = (prepared[i].error ?? "unreadable").slice(0, 300);
+        }
+        db.put("candidates", c);
       });
-      const cand = db.get("candidates", c.id);
-      if (r.status === "accepted" && cand) {
-        accepted++;
-        if (r.photo_id !== undefined) importedIds.push(r.photo_id);
-        cand.decision = "auto_accept";
-        cand.decided_by = "auto";
-        db.put("candidates", cand);
+      for (let i = 0; i < batch.length; i++) {
+        const c = batch[i];
+        if (c.decision !== "auto_accept") continue;
+        const p = prepared[i];
+        const blob = await blobs.get(c.file_path);
+        if (!blob) continue;
+        const r = await ingestFile(blob, {
+          name: c.file_name,
+          source: "snapchat",
+          sourceRef: stagingPrefix(sid),
+          sessionId: sid,
+          fileKey: c.file_path,
+          snapchatDate: c.source_date,
+          snapchatConfidence: c.date_source === "snapchat_metadata" ? "high" : "medium",
+          index,
+          settings,
+          sha256: p.sha256,
+          bytes: p.bytes,
+          bitmap: p.bitmap,
+        });
+        const cand = db.get("candidates", c.id);
+        if (r.status === "accepted" && cand) {
+          accepted++;
+          if (r.photo_id !== undefined) importedIds.push(r.photo_id);
+          cand.decision = "auto_accept";
+          cand.decided_by = "auto";
+          db.put("candidates", cand);
+        }
       }
-    }
-    const done = Math.min(total, i + scoreBatchSize);
-    const el = (Date.now() - t0) / 1000;
-    const eta = done ? (el / done) * (total - done) : 0;
-    ctx.progress(
-      done,
-      total,
-      `Scored ${done}/${total} · ${accepted} imported · ETA ${Math.floor(eta / 60)}m${String(Math.floor(eta % 60)).padStart(2, "0")}s`,
-    );
-  }
+      doneCount += batch.length;
+      const el = (Date.now() - t0) / 1000;
+      const eta = doneCount ? (el / doneCount) * (total - doneCount) : 0;
+      ctx.progress(
+        doneCount,
+        total,
+        `Scored ${doneCount}/${total} · ${accepted} imported · ETA ${Math.floor(eta / 60)}m${String(Math.floor(eta % 60)).padStart(2, "0")}s`,
+      );
+    },
+  });
 
   const dec: Record<string, number> = {};
   for (const c of db.where("candidates", (x) => x.session_id === sid)) dec[c.decision] = (dec[c.decision] ?? 0) + 1;
@@ -509,7 +546,7 @@ export async function runImport(ctx: JobContext, sid: number, deferCompletion = 
   }
   db.put("import_sessions", sess);
   await db.flush();
-  const msg = `Snapchat: ${counts.accepted} imported, ${counts.review} to review, ${counts.rejected} rejected${promptNote}`;
+  const msg = `Snapchat: ${counts.accepted} imported, ${counts.review} to review, ${counts.rejected} rejected${filterNote()}`;
   return { message: msg, counts, session_id: sid, photo_ids: importedIds };
 }
 
@@ -552,6 +589,14 @@ async function unpackAll(ctx: JobContext, sid: number) {
   db.put("import_sessions", sess);
   const done = new Set((opts.extracted_zips ?? []) as string[]);
   const existing = await stagedSizes(sid);
+  const staged = kvGet<StagedInfo>(stagedInfoKey(sid), {});
+  let savedCount = Object.keys(staged).length;
+  const saveStaged = (everyAtLeast = 0) => {
+    const n = Object.keys(staged).length;
+    if (n - savedCount < everyAtLeast || n === savedCount) return;
+    kvSet(stagedInfoKey(sid), { ...staged });
+    savedCount = n;
+  };
   for (let i = 0; i < zips.length; i++) {
     await ctx.checkCancelled();
     const z = zips[i];
@@ -561,10 +606,22 @@ async function unpackAll(ctx: JobContext, sid: number) {
     ctx.progress(i, zips.length, `Unpacking ${z.name} (${i + 1}/${zips.length})`);
     const counts: Counts = {};
     let n = 0;
-    await extractZip(new ZipReader(f), sid, counts, existing, 0, ctx, () => {
-      n++;
-      if (n % 25 === 0) ctx.message(`Unpacking ${z.name} (${i + 1}/${zips.length}): ${n} photos`);
-    });
+    await extractZip(
+      new ZipReader(f),
+      sid,
+      counts,
+      existing,
+      0,
+      ctx,
+      () => {
+        n++;
+        if (n % 25 === 0) ctx.message(`Unpacking ${z.name} (${i + 1}/${zips.length}): ${n} photos`);
+      },
+      undefined,
+      staged,
+      () => saveStaged(200),
+    );
+    saveStaged();
     done.add(z.path);
     sess = sessionOrThrow(sid);
     const o = { ...(sess.options ?? {}) } as Record<string, unknown>;
@@ -609,7 +666,7 @@ export async function jobSnapchatZips(ctx: JobContext, params: Record<string, un
       const c = result.counts ?? {};
       result.message =
         `Snapchat import and processing complete: ${c.accepted ?? 0} imported, ` +
-        `${c.review ?? 0} ready for review, ${c.rejected ?? 0} filtered out${promptNote}`;
+        `${c.review ?? 0} ready for review, ${c.rejected ?? 0} filtered out${filterNote()}`;
     }
     return result;
   } catch (e) {

@@ -180,12 +180,14 @@ async function apply(cand: ImportCandidateRow, decision: string) {
     if (!src) throw new HttpError(410, `source file is gone: ${cand.file_name} (its staged copy was deleted)`);
     const r = await ingestFile(src, {
       name: cand.file_name,
-      source: "snapchat",
+      source: s?.kind ?? "snapchat",
       sourceRef: s?.root_path ?? null,
       sessionId: cand.session_id,
       fileKey: cand.file_path,
-      snapchatDate: cand.source_date,
+      // an upload candidate (photo filter) takes its date from the file, like any upload
+      snapchatDate: !s || s.kind === "snapchat" ? cand.source_date : null,
       snapchatConfidence: cand.date_source === "snapchat_metadata" ? "high" : "medium",
+      mtimeMs: (src as File).lastModified || null,
       index: loadIngestIndex(),
       settings: loadSettings(),
       force: true,

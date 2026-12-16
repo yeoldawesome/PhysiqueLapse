@@ -22,6 +22,26 @@ export function listenForWorker(): void {
 }
 
 /**
+ * The page is served before the worker exists on a first visit (and by an older worker after an
+ * update), so it is not cross-origin isolated yet: reload once, now that the worker controls it
+ * and will add the COOP / COEP headers (public/sw.js). Once per tab session, so a browser that
+ * ignores the headers never loops.
+ */
+const ISOLATION_RELOAD = false; // keep in step with ISOLATE in public/sw.js (off until verified)
+function reloadForIsolation(): boolean {
+  if (!ISOLATION_RELOAD) return false;
+  try {
+    if (typeof window === "undefined" || !window.isSecureContext || typeof crossOriginIsolated === "undefined" || crossOriginIsolated) return false;
+    if (sessionStorage.getItem("pl-coi-reload")) return false;
+    sessionStorage.setItem("pl-coi-reload", String(Date.now()));
+    location.reload();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Register the worker. Resolves once this page is controlled by it (on the very first visit
  * that needs a moment: the worker claims the page when it activates).
  */
@@ -34,11 +54,14 @@ export async function registerWorker(): Promise<boolean> {
     console.warn("service worker registration failed", e);
     return false;
   }
-  if (navigator.serviceWorker.controller) return true;
-  await new Promise<void>((resolve) => {
-    const done = () => resolve();
-    navigator.serviceWorker.addEventListener("controllerchange", done, { once: true });
-    setTimeout(done, 4000);
-  });
-  return !!navigator.serviceWorker.controller;
+  if (!navigator.serviceWorker.controller) {
+    await new Promise<void>((resolve) => {
+      const done = () => resolve();
+      navigator.serviceWorker.addEventListener("controllerchange", done, { once: true });
+      setTimeout(done, 4000);
+    });
+  }
+  const controlled = !!navigator.serviceWorker.controller;
+  if (controlled && reloadForIsolation()) await new Promise<void>(() => {}); // the page is reloading
+  return controlled;
 }

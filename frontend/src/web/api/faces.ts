@@ -1,9 +1,10 @@
 /** Face group (port of api/faces.py) + the detect_faces job. */
+import { fusedJob } from "../services/checks";
 import { enqueue, jobToDict, registerJob } from "../jobs";
 import { route } from "../router";
-import { faceSequence, faceSummary, jobDetectFaces } from "../services/face_view";
+import { faceSequence, faceSummary } from "../services/face_view";
 
-registerJob("detect_faces", { lane: "cv", title: "Find faces" }, jobDetectFaces);
+registerJob("detect_faces", { lane: "cv", title: "Find faces" }, (ctx, params) => fusedJob("detect_faces", ctx, params));
 
 route("POST", "/faces/detect", (req) => {
   const b = req.json<{ force?: boolean; ids?: number[] | null }>();

@@ -1,10 +1,11 @@
 /** Filter people (port of api/people.py) + the scan_people job. */
 import { blobs, db, type PhotoRow } from "../db";
+import { fusedJob } from "../services/checks";
 import { enqueue, jobToDict, registerJob } from "../jobs";
 import { apiPath, BlobReply, HttpError, route } from "../router";
-import { faceCropIds, faceCropKey, jobScanPeople, setLabel, suggestions, summary } from "../services/people";
+import { faceCropIds, faceCropKey, setLabel, suggestions, summary } from "../services/people";
 
-registerJob("scan_people", { lane: "cv", title: "Find faces (filter people)" }, jobScanPeople);
+registerJob("scan_people", { lane: "cv", title: "Find faces (filter people)" }, (ctx, params) => fusedJob("scan_people", ctx, params));
 
 function item(p: PhotoRow, crops: Set<number>) {
   return {

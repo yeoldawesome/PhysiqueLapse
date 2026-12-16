@@ -22,7 +22,7 @@ import {
 import { loadSettings } from "../settings";
 import { LANDMARK_NAMES, MIRROR_PERM, type LandmarkData } from "./landmarks";
 import { pyRound } from "./features";
-import { perfAdd } from "../perf";
+import { perfAdd, timed } from "../perf";
 
 export type PosePoint = LandmarkPointRow;
 export interface PoseMask {
@@ -36,7 +36,9 @@ const BASE = (import.meta.env.BASE_URL || "/").replace(/\/?$/, "/");
 
 type Variant = "lite" | "full" | "heavy";
 let currentVariant: Variant | null = null;
-const landmarkers = new Map<number, Promise<PoseLandmarker>>();
+// one instance per (numPoses, masks): segmentation masks are only computed and read back by the
+// instance that is asked for them (the model graph is cheaper without that output)
+const landmarkers = new Map<string, Promise<PoseLandmarker>>();
 let activeDelegate: "GPU" | "CPU" | null = null;
 let gpuBroken = false;
 
@@ -50,9 +52,12 @@ export function usePoseCpu(on = true): void {
   closePose();
 }
 
-async function create(
+/** Create a standalone landmarker (not cached). Used by getLandmarker and by the benchmarks. */
+export async function createLandmarker(
   variant: Variant,
   numPoses: number,
+  masks: boolean,
+  delegateOverride?: "GPU" | "CPU",
 ): Promise<PoseLandmarker> {
   const { FilesetResolver, PoseLandmarker } =
     await import("@mediapipe/tasks-vision");
@@ -68,9 +73,9 @@ async function create(
       minPoseDetectionConfidence: 0.5,
       minPosePresenceConfidence: 0.5,
       minTrackingConfidence: 0.5,
-      // always on: one model instance serves both (masks are only read when asked for)
-      outputSegmentationMasks: true,
+      outputSegmentationMasks: masks,
     });
+  if (delegateOverride) return make(delegateOverride);
   if (!gpuBroken) {
     try {
       const lm = await make("GPU");
@@ -90,16 +95,18 @@ async function create(
 export function getLandmarker(
   numPoses = 1,
   variant: Variant = loadSettings().pose_model,
+  masks = true,
 ): Promise<PoseLandmarker> {
   if (currentVariant !== variant) {
     closePose();
     currentVariant = variant;
   }
-  let p = landmarkers.get(numPoses);
+  const key = `${numPoses}:${masks ? 1 : 0}`;
+  let p = landmarkers.get(key);
   if (!p) {
-    p = create(variant, numPoses);
-    landmarkers.set(numPoses, p);
-    p.catch(() => landmarkers.delete(numPoses)); // let a later call retry
+    p = createLandmarker(variant, numPoses, masks);
+    landmarkers.set(key, p);
+    p.catch(() => landmarkers.delete(key)); // let a later call retry
   }
   return p;
 }
@@ -113,6 +120,32 @@ export function closePose(): void {
 }
 
 /**
+ * Compile the GPU programs / allocate the model before the first real photo (the first detect()
+ * costs seconds on a cold GPU, ~0.1 s afterwards). Runs one detect on a blank frame.
+ * Call it as early as is convenient; idempotent per (numPoses, masks) instance.
+ */
+const warmed = new Set<string>();
+export async function warmPose(opts: { numPoses?: number; masks?: boolean } = {}): Promise<void> {
+  const numPoses = opts.numPoses ?? 1;
+  const masks = opts.masks ?? true;
+  const lm = await getLandmarker(numPoses, undefined, masks);
+  const key = `${currentVariant}:${numPoses}:${masks ? 1 : 0}:${activeDelegate}`;
+  if (warmed.has(key)) return;
+  warmed.add(key);
+  const c = makeCanvas(512, 512);
+  const g = ctx2d(c);
+  g.fillStyle = "#777";
+  g.fillRect(0, 0, 512, 512);
+  const t = performance.now();
+  try {
+    lm.detect(c as DetectInput);
+  } catch {
+    /* the first real call reports/handles a broken delegate */
+  }
+  perfAdd("pose.warm", performance.now() - t);
+}
+
+/**
  * Detect up to numPoses poses. Coordinates are pixels of the given image. With masks, each pose
  * gets its body-outline probability mask (same size as the image), copied out of MediaPipe.
  */
@@ -121,7 +154,8 @@ export async function detectPoses(
   opts: { numPoses?: number; masks?: boolean } = {},
 ): Promise<{ poses: PosePoint[][]; masks: (PoseMask | null)[] }> {
   const numPoses = opts.numPoses ?? 1;
-  const lm = await getLandmarker(numPoses);
+  const wantMasks = Boolean(opts.masks);
+  const lm = await getLandmarker(numPoses, undefined, wantMasks);
   const tPose = performance.now();
   try {
     const w = img.width;
@@ -142,7 +176,7 @@ export async function detectPoses(
             })),
           );
         }
-        if (opts.masks) {
+        if (wantMasks) {
           const seg = res.segmentationMasks ?? [];
           for (let i = 0; i < poses.length; i++) {
             const m = seg[i];
@@ -168,7 +202,7 @@ export async function detectPoses(
       closePose();
       poses.length = 0;
       masks.length = 0;
-      run(await getLandmarker(numPoses));
+      run(await getLandmarker(numPoses, undefined, wantMasks));
     }
     return { poses, masks };
   } finally {
@@ -304,12 +338,11 @@ export async function maskToPng(mask: PoseMask): Promise<Blob> {
   const c = makeCanvas(width, height);
   const g = ctx2d(c);
   const im = g.createImageData(width, height);
-  const px = im.data;
-  for (let i = 0, j = 0; i < data.length; i++, j += 4) {
+  const px = new Uint32Array(im.data.buffer); // one store per pixel (little-endian ABGR)
+  for (let i = 0; i < data.length; i++) {
     const v = data[i];
     const b = v <= 0 ? 0 : v >= 1 ? 255 : Math.floor(v * 255); // astype(uint8) truncates
-    px[j] = px[j + 1] = px[j + 2] = b;
-    px[j + 3] = 255;
+    px[i] = 0xff000000 | (b << 16) | (b << 8) | b;
   }
   g.putImageData(im, 0, 0);
   if ("convertToBlob" in c) return c.convertToBlob({ type: "image/png" });
@@ -325,34 +358,57 @@ export async function saveMask(photoId: number, mask: PoseMask): Promise<void> {
   await blobs.put(`mask/${photoId}`, await maskToPng(mask));
 }
 
-/** Decode one photo, detect at landmark_input_long_side, scale back to original pixels (extract_for_photo). */
-export async function extractForPhoto(
+/** A photo decoded and downscaled for detection (see preparePhoto). */
+export interface PreparedPhoto {
+  img: DetectInput;
+  W: number;
+  H: number;
+  sx: number;
+  sy: number;
+  release(): void;
+}
+
+/** Decode one photo upright and resize to landmark_input_long_side. No model work, so it can run while another photo is detected. */
+export async function preparePhoto(
   photoId: number,
-  opts: { variant: string; longSide: number; tta: boolean },
-): Promise<LandmarkData> {
-  const bmp = await decodePhoto(photoId);
+  longSide: number,
+): Promise<PreparedPhoto> {
+  const bmp = await timed("lm.decode", () => decodePhoto(photoId));
   const W = bmp.width;
   const H = bmp.height;
-  let res: Awaited<ReturnType<typeof detectImage>>;
-  let sx = 1,
-    sy = 1;
   try {
-    const small =
-      Math.max(W, H) > opts.longSide ? resizeLongSide(bmp, opts.longSide) : bmp;
-    sx = W / small.width;
-    sy = H / small.height;
-    res = await detectImage(small as DetectInput, { tta: opts.tta });
-    if (small !== bmp && "width" in small) {
-      (small as AnyCanvas).width = 1; // release the pixels now (Safari keeps canvases around)
-    }
+    const small = Math.max(W, H) > longSide ? resizeLongSide(bmp, longSide) : bmp;
+    return {
+      img: small as DetectInput,
+      W,
+      H,
+      sx: W / small.width,
+      sy: H / small.height,
+      release() {
+        if (small !== bmp) (small as AnyCanvas).width = 1; // release the pixels now (Safari keeps canvases around)
+        else bmp.close();
+      },
+    };
   } finally {
-    bmp.close();
+    if (Math.max(W, H) > longSide) bmp.close();
   }
-  if (res.mask) await saveMask(photoId, res.mask);
+}
+
+/** Detect on a prepared photo (releases it). The mask, if any, is returned for the caller to save. */
+export async function detectPrepared(
+  prep: PreparedPhoto,
+  opts: { variant: string; tta: boolean },
+): Promise<{ data: LandmarkData; mask: PoseMask | null }> {
+  let res: Awaited<ReturnType<typeof detectImage>>;
+  try {
+    res = await timed("lm.detect", () => detectImage(prep.img, { tta: opts.tta }));
+  } finally {
+    prep.release();
+  }
   const data: LandmarkData = {
     model: `mediapipe-pose-${opts.variant}`,
-    image_w: W,
-    image_h: H,
+    image_w: prep.W,
+    image_h: prep.H,
     detected: false,
     num_people: res.n,
     points: [],
@@ -360,8 +416,19 @@ export async function extractForPhoto(
   if (res.pose) {
     data.detected = true;
     data.points = res.pose.map((p) =>
-      pointAsDict({ ...p, x_px: p.x_px * sx, y_px: p.y_px * sy }),
+      pointAsDict({ ...p, x_px: p.x_px * prep.sx, y_px: p.y_px * prep.sy }),
     );
   }
+  return { data, mask: res.mask };
+}
+
+/** Decode one photo, detect at landmark_input_long_side, scale back to original pixels (extract_for_photo). */
+export async function extractForPhoto(
+  photoId: number,
+  opts: { variant: string; longSide: number; tta: boolean },
+): Promise<LandmarkData> {
+  const prep = await preparePhoto(photoId, opts.longSide);
+  const { data, mask } = await detectPrepared(prep, opts);
+  if (mask) await timed("lm.savemask", () => saveMask(photoId, mask));
   return data;
 }

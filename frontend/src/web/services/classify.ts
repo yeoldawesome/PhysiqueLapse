@@ -145,6 +145,10 @@ export class PoseMatcher {
   k: number;
   other: number | null;
   categories: number[];
+  private flat: Float64Array;
+  private dim: number;
+  private byCat: Int32Array[];
+  private dbuf: Float64Array;
 
   constructor(examples: Example[], k = 2, other: number | null = null) {
     this.X = examples.map((e) => e.vector.map((v, i) => v * WEIGHTS[i]));
@@ -152,20 +156,40 @@ export class PoseMatcher {
     this.k = Math.max(1, k);
     this.other = other;
     this.categories = [...new Set(this.y)].sort((a, b) => a - b);
+    // flat copies for the distance loop (no allocation per query)
+    this.dim = this.X.length ? this.X[0].length : 0;
+    this.flat = new Float64Array(this.X.length * this.dim);
+    this.X.forEach((x, i) => this.flat.set(x, i * this.dim));
+    this.byCat = this.categories.map((c) => Int32Array.from(this.y.flatMap((yy, i) => (yy === c ? [i] : []))));
+    this.dbuf = new Float64Array(this.X.length);
   }
 
   distances(vec: number[]): Map<number, number> {
-    const q = vec.map((v, i) => v * WEIGHTS[i]);
-    const d = this.X.map((x) => {
+    const dim = this.dim;
+    const flat = this.flat;
+    const d = this.dbuf;
+    const q = new Float64Array(dim);
+    for (let i = 0; i < dim; i++) q[i] = vec[i] * WEIGHTS[i];
+    for (let e = 0, o = 0; e < d.length; e++, o += dim) {
       let s = 0;
-      for (let i = 0; i < x.length; i++) s += (x[i] - q[i]) ** 2;
-      return Math.sqrt(s);
-    });
-    const out = new Map<number, number>();
-    for (const c of this.categories) {
-      const ds = d.filter((_, i) => this.y[i] === c).sort((a, b) => a - b).slice(0, this.k);
-      out.set(c, ds.reduce((a, b) => a + b, 0) / ds.length);
+      for (let i = 0; i < dim; i++) {
+        const t = flat[o + i] - q[i];
+        s += t ** 2;
+      }
+      d[e] = Math.sqrt(s);
     }
+    const out = new Map<number, number>();
+    const k = this.k;
+    this.categories.forEach((c, ci) => {
+      const idx = this.byCat[ci];
+      const ds = new Float64Array(idx.length);
+      for (let i = 0; i < idx.length; i++) ds[i] = d[idx[i]];
+      ds.sort();
+      const m = Math.min(k, ds.length);
+      let sum = 0;
+      for (let i = 0; i < m; i++) sum += ds[i]; // ascending, like the original reduce
+      out.set(c, sum / m);
+    });
     return out;
   }
 

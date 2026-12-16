@@ -54,6 +54,8 @@ export const DEFAULTS = {
   filter_clip_weight: 0.65,
   filter_pose_weight: 0.35,
   filter_pose_gate: 0.15,
+  // web: run the physique filter on photo uploads too (auto-reject / review go to the review queue)
+  filter_uploads: true,
   clip_positive_prompts: DEFAULT_POSITIVE_PROMPTS,
   clip_negative_prompts: DEFAULT_NEGATIVE_PROMPTS,
   playback_fps: 2.0,

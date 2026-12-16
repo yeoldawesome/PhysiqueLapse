@@ -15,6 +15,14 @@
  * version may still load one of its lazy chunks); older ones are deleted. Models live in their
  * own cache that only changes when the model files change (they are ~100 MB; no re-download per deploy).
  *
+ * 3. Cross-origin isolation (COOP + COEP on every same-origin response). GitHub Pages cannot send
+ *    headers, so the worker adds them (the "coi-serviceworker" technique). That makes
+ *    SharedArrayBuffer available, i.e. multithreaded WebAssembly for ONNX Runtime (CLIP, faces).
+ *    `require-corp` (not `credentialless`) because Safari has no credentialless; it is safe
+ *    because the app loads nothing cross-origin (models, WebAssembly, fonts and icons are all
+ *    self-hosted). The first visit is served before the worker exists, so the page reloads
+ *    once after the worker takes control (src/web/bridge.ts).
+ *
  * Only used by the web build; the desktop build never registers it.
  */
 const BUILD = "__PL_BUILD__";
@@ -59,6 +67,18 @@ self.addEventListener("activate", (e) => {
   );
 });
 
+/** The same response with COOP / COEP added (an opaque or redirect response cannot be rebuilt: returned as is). */
+// OFF until verified end to end (video export, Snapchat import) under isolation; set true to enable.
+const ISOLATE = false;
+function isolate(res) {
+  if (!ISOLATE || !res || res.status < 200 || res.status > 599 || res.type === "opaque" || res.type === "opaqueredirect") return res;
+  const h = new Headers(res.headers);
+  h.set("Cross-Origin-Opener-Policy", "same-origin");
+  h.set("Cross-Origin-Embedder-Policy", "require-corp");
+  const empty = res.status === 101 || res.status === 204 || res.status === 205 || res.status === 304;
+  return new Response(empty ? null : res.body, { status: res.status, statusText: res.statusText, headers: h });
+}
+
 const scopePath = () => new URL(self.registration.scope).pathname; // e.g. "/PhysiqueLapse/"
 
 self.addEventListener("fetch", (e) => {
@@ -66,11 +86,11 @@ self.addEventListener("fetch", (e) => {
   if (url.origin !== self.location.origin) return;
   const base = scopePath();
   if (url.pathname.startsWith(base + "api/")) {
-    e.respondWith(forward(e));
+    e.respondWith(forward(e).then(isolate));
     return;
   }
   if (e.request.method !== "GET" || e.request.headers.has("range")) return;
-  e.respondWith(shell(e.request, url, base));
+  e.respondWith(shell(e.request, url, base).then(isolate));
 });
 
 /** Network first for pages, cache first for hashed assets and models; everything cached for offline. */

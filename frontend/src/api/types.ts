@@ -198,6 +198,8 @@ export interface Settings {
   filter_clip_weight: number;
   filter_pose_weight: number;
   filter_pose_gate: number;
+  /** Web only: run the physique filter on photo uploads too. */
+  filter_uploads?: boolean;
   clip_positive_prompts: string[];
   clip_negative_prompts: string[];
   playback_fps: number;

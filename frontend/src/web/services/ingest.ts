@@ -10,11 +10,12 @@
  * not imported (near-duplicate, previously deleted) is kept so "keep anyway" still works.
  */
 import { blobs, db, now, type ImportCandidateRow, type ImportSessionRow, type PhotoRow } from "../db";
-import { decode, extOf, isImageName, isVideoName, MIME, resizeLongSide, makeCanvas, ctx2d, BG, toJpeg, type AnyCanvas } from "../imaging";
-import { enqueue, hasJob, registerJob, type ChainStep, type JobContext } from "../jobs";
+import { BG, decode, downscaleChain, hexOf, extOf, isImageName, isVideoName, MIME, toJpeg, type AnyCanvas } from "../imaging";
+import { enqueue, hasJob, JobCancelled, registerJob, type ChainStep, type JobContext } from "../jobs";
 import { loadSettings, kvGet, kvSet, type AppSettings } from "../settings";
 import { readExif, resolveDate } from "./dates";
-import { PhashIndex, phashImage } from "./phash";
+import { filterStream } from "./import_filter";
+import { PhashIndex, phashFromCanvas } from "./phash";
 import { timed } from "../perf";
 
 export const THUMB_LONG_SIDE = 400;
@@ -165,21 +166,7 @@ export function upsertCandidate(
   return db.put("candidates", c);
 }
 
-const hexOf = (buf: ArrayBuffer) => [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, "0")).join("");
-
 const ALPHA_EXTS = new Set(["png", "webp", "gif", "avif", "tif", "tiff", "bmp"]);
-
-/** Resize and flatten (transparent pixels -> the app background, like images.open_image). */
-function rendition(bmp: ImageBitmap, longSide: number, flatten: boolean): AnyCanvas {
-  const c = resizeLongSide(bmp, longSide);
-  if (!flatten) return c;
-  const out = makeCanvas(c.width, c.height);
-  const g = ctx2d(out);
-  g.fillStyle = BG;
-  g.fillRect(0, 0, out.width, out.height);
-  g.drawImage(c as CanvasImageSource, 0, 0);
-  return out;
-}
 
 /** Ingest one file. */
 export async function ingestFile(file: Blob, opts: IngestOptions): Promise<IngestResult> {
@@ -217,6 +204,7 @@ export async function ingestFile(file: Blob, opts: IngestOptions): Promise<Inges
       db.put("candidates", cand);
       if (old && old.startsWith("staging/")) await blobs.delete(old).catch(() => undefined);
     }
+    if (opts.fileKey) await blobs.persist(opts.fileKey); // kept for "keep anyway": must outlive the page
     return { status: "skipped_ledger", candidate_id: cand.id, message: `previously ${cand.decision}` };
   }
 
@@ -233,10 +221,19 @@ export async function ingestFile(file: Blob, opts: IngestOptions): Promise<Inges
   }
 
   try {
+    // One downscale chain: 1600 from the bitmap, 400 from the 1600 (instead of both from the full
+    // bitmap). The perceptual hash is taken from the 400 px canvas (Lanczos from there matches the
+    // exact full-resolution hash to ~0.13 bit on average, 2 bits at most, on 200 real photos).
+    const flatten = ALPHA_EXTS.has(ext === "jpeg" ? "jpg" : ext);
+    let previewCanvas: AnyCanvas | null = null;
+    let thumbCanvas: AnyCanvas | null = null;
+    let chainError: unknown = null;
     let ph: string | null = null;
     try {
-      ph = timed("phash", () => phashImage(bmp));
-    } catch {
+      [previewCanvas, thumbCanvas] = timed("resize", () => downscaleChain(bmp, [PREVIEW_LONG_SIDE, THUMB_LONG_SIDE], flatten ? BG : undefined));
+      ph = timed("phash", () => phashFromCanvas(thumbCanvas as AnyCanvas));
+    } catch (e) {
+      chainError = e;
       ph = null;
     }
 
@@ -249,6 +246,7 @@ export async function ingestFile(file: Blob, opts: IngestOptions): Promise<Inges
           { decision: "duplicate", duplicate_of_photo_id: nearId, phash: ph, media_type: "image", error: `near-duplicate (distance ${dist})` },
         );
         index.candidatesBySha.set(sha, c);
+        if (opts.fileKey) await blobs.persist(opts.fileKey); // kept for "keep anyway": must outlive the page
         return { status: "near_duplicate", duplicate_of: nearId, candidate_id: c.id, message: `near-duplicate (d=${dist})` };
       }
     }
@@ -285,12 +283,13 @@ export async function ingestFile(file: Blob, opts: IngestOptions): Promise<Inges
     );
     const pid = photo.id;
     try {
-      const flatten = ALPHA_EXTS.has(storedExt);
-      const thumb = await toJpeg(timed("resize", () => rendition(bmp, THUMB_LONG_SIDE, flatten)), 0.85);
-      const preview = await toJpeg(timed("resize", () => rendition(bmp, PREVIEW_LONG_SIDE, flatten)), 0.9);
-      await blobs.put(`original/${pid}`, file);
-      await blobs.put(`thumb/${pid}`, thumb);
-      await blobs.put(`preview/${pid}`, preview);
+      if (!previewCanvas || !thumbCanvas) throw chainError ?? new Error("could not resize");
+      const [thumb, preview] = await Promise.all([toJpeg(thumbCanvas, 0.85), toJpeg(previewCanvas, 0.9)]);
+      await blobs.putMany([
+        [`original/${pid}`, file],
+        [`thumb/${pid}`, thumb],
+        [`preview/${pid}`, preview],
+      ]);
       cand = candidateFor(sha);
       const c = upsertCandidate(
         cand,
@@ -441,7 +440,8 @@ export async function runIngestSession(ctx: JobContext, sessionId: number, files
   sess.counts = counts;
   db.put("import_sessions", sess);
   const total = files.length;
-  ctx.progress(0, total, `Importing ${total} files`);
+  const filtering = !!settings.filter_uploads;
+  ctx.progress(0, total, filtering ? `Importing ${total} files (checking they are physique photos)` : `Importing ${total} files`);
   let done = 0;
   const newIds: number[] = [];
   const finish = (s: ImportSessionRow, status: string) => {
@@ -450,40 +450,104 @@ export async function runIngestSession(ctx: JobContext, sessionId: number, files
     s.counts = { ...counts };
     db.put("import_sessions", s);
   };
+  const sourceRef = sess.root_path || `session:${sessionId}`;
+  const tick = (f: StagedFile, label: string) => {
+    done++;
+    sess.counts = { ...counts };
+    db.put("import_sessions", sess);
+    ctx.progress(done, total, `${f.name.slice(0, 60)} - ${label.replace(/_/g, " ")}`);
+  };
+  /** Count an ingest result and drop the staged copy when the library has its own (or never needs it). */
+  const settle = async (f: StagedFile, r: IngestResult) => {
+    bump(counts, RESULT_TO_COUNT[r.status] ?? "errors");
+    if (r.status === "accepted" && r.photo_id !== undefined) newIds.push(r.photo_id);
+    // kept for near-duplicates and previously deleted files, which "keep anyway" can still import.
+    if (r.status !== "near_duplicate" && r.status !== "skipped_ledger") {
+      await blobs.delete(f.key);
+      const c = r.candidate_id !== undefined ? db.get("candidates", r.candidate_id) : undefined;
+      if (c && c.file_path === f.key) {
+        c.file_path = "";
+        db.put("candidates", c);
+      }
+    }
+    tick(f, r.status);
+  };
+  const plain = async (f: StagedFile, extra: Partial<IngestOptions> = {}) => {
+    const blob = await blobs.get(f.key);
+    const r: IngestResult = !blob
+      ? { status: "error", message: "staged file missing" }
+      : await ingestFile(blob, { name: f.name, source, sourceRef, sessionId, fileKey: f.key, mtimeMs: f.mtimeMs, settings, index, ...extra });
+    await settle(f, r);
+  };
   try {
+    const photos: StagedFile[] = [];
     for (const f of files) {
-      await ctx.checkCancelled();
       if (isImageName(f.name)) bump(counts, "images");
-      const blob = await blobs.get(f.key);
-      let r: IngestResult;
-      if (!blob) r = { status: "error", message: "staged file missing" };
-      else
-        r = await ingestFile(blob, {
-          name: f.name,
-          source,
-          sourceRef: sess.root_path || `session:${sessionId}`,
-          sessionId,
-          fileKey: f.key,
-          mtimeMs: f.mtimeMs,
+      if (filtering && isImageName(f.name)) photos.push(f);
+    }
+    const filtered = new Set<string>();
+    for (const f of files) {
+      if (filtering && isImageName(f.name)) continue;
+      await ctx.checkCancelled();
+      await plain(f);
+    }
+    if (photos.length) {
+      // known photos and files the ledger already rejected are not scored (ingestFile records them)
+      const known = (sha: string) => {
+        if (index.photosBySha.has(sha)) return true;
+        const c = index.candidatesBySha.get(sha);
+        return !!c && ["rejected", "deleted", "auto_reject"].includes(c.decision);
+      };
+      try {
+        await filterStream(photos, {
           settings,
-          index,
+          load: (f) => blobs.get(f.key),
+          skip: (_f, sha) => known(sha),
+          checkCancelled: () => ctx.checkCancelled(),
+          consume: async (batch, prepared, scores) => {
+            for (let i = 0; i < batch.length; i++) {
+              const f = batch[i];
+              const p = prepared[i];
+              const r = scores[i];
+              filtered.add(f.key);
+              if (r === null) {
+                // known/ledger file, or one that failed to read or decode: ingestFile records it as before
+                await plain(f, p.bytes.byteLength ? { sha256: p.sha256, bytes: p.bytes } : {});
+              } else if (r.decision === "auto_accept") {
+                await plain(f, { sha256: p.sha256, bytes: p.bytes, bitmap: p.bitmap });
+              } else {
+                // auto_reject / review: a candidate for the review queue; the staged file stays for "keep anyway"
+                const c = upsertCandidate(
+                  index.candidatesBySha.get(p.sha256),
+                  { sha: p.sha256, path: f.key, displayName: f.name, sessionId },
+                  {
+                    decision: r.decision,
+                    decided_by: "auto",
+                    clip_score: Math.round(r.clip * 10000) / 10000,
+                    pose_score: r.pose,
+                    score: r.score,
+                    media_type: "image",
+                    error: null,
+                  },
+                );
+                index.candidatesBySha.set(p.sha256, c);
+                bump(counts, r.decision === "review" ? "review" : "rejected");
+                tick(f, r.decision);
+              }
+            }
+          },
         });
-      bump(counts, RESULT_TO_COUNT[r.status] ?? "errors");
-      if (r.status === "accepted" && r.photo_id !== undefined) newIds.push(r.photo_id);
-      // the library has its own copy now (or never needs this one): drop the staged file. Kept for
-      // near-duplicates and previously deleted files, which "keep anyway" can still import.
-      if (r.status !== "near_duplicate" && r.status !== "skipped_ledger") {
-        await blobs.delete(f.key);
-        const c = r.candidate_id !== undefined ? db.get("candidates", r.candidate_id) : undefined;
-        if (c && c.file_path === f.key) {
-          c.file_path = "";
-          db.put("candidates", c);
+      } catch (e) {
+        if (ctx.cancelled || e instanceof JobCancelled) throw e;
+        // the filter itself is unavailable (models missing, out of memory): import the rest unfiltered
+        console.warn("physique filter failed, importing the remaining files without it", e);
+        counts.filter_unavailable = 1;
+        for (const f of photos) {
+          if (filtered.has(f.key)) continue;
+          await ctx.checkCancelled();
+          await plain(f);
         }
       }
-      done++;
-      sess.counts = { ...counts };
-      db.put("import_sessions", sess);
-      ctx.progress(done, total, `${f.name.slice(0, 60)} - ${r.status.replace(/_/g, " ")}`);
     }
   } catch (e) {
     finish(sess, ctx.cancelled ? "cancelled" : "failed");
@@ -492,16 +556,19 @@ export async function runIngestSession(ctx: JobContext, sessionId: number, files
   finish(sess, "done");
   let msg = `Imported ${counts.accepted ?? 0} of ${total} files`;
   const extras: string[] = [];
+  if (counts.review) extras.push(`${counts.review} to review`);
+  if (counts.rejected) extras.push(`${counts.rejected} filtered out (not physique photos; see Review)`);
   if (counts.duplicates) extras.push(`${counts.duplicates} duplicates`);
   if (counts.near_duplicates) extras.push(`${counts.near_duplicates} near-duplicates`);
   if (counts.errors) extras.push(`${counts.errors} errors`);
+  if (counts.filter_unavailable) extras.push("physique filter unavailable, imported unfiltered");
   if (extras.length) msg += " (" + extras.join(", ") + ")";
   ctx.progress(total, total, msg);
   await db.flush();
   return { message: msg, counts, session_id: sessionId, photo_ids: newIds } as { message: string; counts: Record<string, number>; session_id: number; photo_ids: number[]; chain?: ChainStep[] };
 }
 
-registerJob("ingest_upload", { lane: "io", title: "Import uploaded files" }, async (ctx, params) => {
+registerJob("ingest_upload", { lane: "cv", title: "Import uploaded files" }, async (ctx, params) => {
   const sid = Number(params.session_id);
   const prefix = `staging/${sid}/`;
   const items = getUploadItems(sid);

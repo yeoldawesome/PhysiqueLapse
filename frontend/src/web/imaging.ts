@@ -22,8 +22,9 @@ export function makeCanvas(w: number, h: number): AnyCanvas {
   return c;
 }
 
-export function ctx2d(c: AnyCanvas): Ctx2D {
-  const g = c.getContext("2d", { willReadFrequently: false }) as Ctx2D | null;
+/** `cpu`: a CPU-backed canvas (willReadFrequently), best for draw-once-then-read-back work such as resize + JPEG encode. */
+export function ctx2d(c: AnyCanvas, cpu = false): Ctx2D {
+  const g = c.getContext("2d", { willReadFrequently: cpu }) as Ctx2D | null;
   if (!g) throw new Error("2-D canvas not available");
   g.imageSmoothingEnabled = true;
   g.imageSmoothingQuality = "high";
@@ -54,6 +55,94 @@ async function decodeRaw(blob: Blob): Promise<ImageBitmap> {
   }
 }
 
+/**
+ * Displayed [width, height] (EXIF rotation applied) read from a JPEG / PNG header, or null when the
+ * format is not recognised. Reads only the first 128 KB of the blob.
+ */
+export async function peekSize(blob: Blob): Promise<[number, number] | null> {
+  let u: Uint8Array;
+  try {
+    u = new Uint8Array(await blob.slice(0, 131072).arrayBuffer());
+  } catch {
+    return null;
+  }
+  if (u.length > 24 && u[0] === 0x89 && u[1] === 0x50 && u[2] === 0x4e && u[3] === 0x47) {
+    const v = new DataView(u.buffer, u.byteOffset, u.byteLength);
+    return [v.getUint32(16), v.getUint32(20)];
+  }
+  if (u.length < 4 || u[0] !== 0xff || u[1] !== 0xd8) return null;
+  const v = new DataView(u.buffer, u.byteOffset, u.byteLength);
+  let orient = 1;
+  let sawExif = false;
+  let p = 2;
+  while (p + 4 <= u.length) {
+    if (u[p] !== 0xff) return null;
+    const m = u[p + 1];
+    if (m === 0xff) {
+      p++;
+      continue;
+    }
+    if (m === 0xd8 || (m >= 0xd0 && m <= 0xd7) || m === 0x01) {
+      p += 2;
+      continue;
+    }
+    const len = v.getUint16(p + 2);
+    if (m === 0xe1 && !sawExif && len >= 16 && v.getUint32(p + 4) === 0x45786966) {
+      sawExif = true;
+      // Exif\0\0, then a TIFF header: byte order, 42, IFD0 offset
+      const t = p + 10;
+      const le = v.getUint16(t) === 0x4949;
+      const ifd = t + v.getUint32(t + 4, le);
+      if (ifd + 2 <= u.length) {
+        const n = v.getUint16(ifd, le);
+        for (let i = 0; i < n && ifd + 2 + i * 12 + 12 <= u.length; i++) {
+          const e = ifd + 2 + i * 12;
+          if (v.getUint16(e, le) === 0x0112) orient = v.getUint16(e + 8, le);
+        }
+      }
+    }
+    const sof = m >= 0xc0 && m <= 0xcf && m !== 0xc4 && m !== 0xc8 && m !== 0xcc;
+    if (sof) {
+      if (p + 9 > u.length) return null;
+      const h = v.getUint16(p + 5);
+      const w = v.getUint16(p + 7);
+      return orient >= 5 && orient <= 8 ? [h, w] : [w, h];
+    }
+    p += 2 + len;
+  }
+  return null;
+}
+
+/**
+ * Decode upright at a reduced size in one step: the browser decodes and scales (createImageBitmap
+ * resizeWidth/resizeHeight/resizeQuality) so the full-size bitmap is never created. The result's
+ * long side is `longSide` (never upscales; smaller images come back at full size). Falls back to
+ * full decode + canvas resize when the header cannot be read or the browser refuses the options.
+ * Caller closes the returned bitmap (a canvas fallback is turned into a bitmap).
+ */
+export async function decodeAt(blob: Blob, longSide: number, quality: "low" | "medium" | "high" = "high"): Promise<ImageBitmap> {
+  const dims = await peekSize(blob);
+  if (dims) {
+    const [w, h] = dims;
+    if (Math.max(w, h) <= longSide) return decode(blob);
+    const s = longSide / Math.max(w, h);
+    try {
+      return await timed("decode", () =>
+        createImageBitmap(blob, { imageOrientation: "from-image", resizeWidth: Math.max(1, Math.round(w * s)), resizeHeight: Math.max(1, Math.round(h * s)), resizeQuality: quality }),
+      );
+    } catch {
+      /* fall through */
+    }
+  }
+  const full = await decode(blob);
+  try {
+    const c = resizeLongSide(full, longSide);
+    return await createImageBitmap(c as ImageBitmapSource);
+  } finally {
+    full.close();
+  }
+}
+
 export type Drawable = ImageBitmap | AnyCanvas | HTMLImageElement;
 export const sizeOf = (d: Drawable) => ({ w: d.width, h: d.height });
 
@@ -61,24 +150,45 @@ export const sizeOf = (d: Drawable) => ({ w: d.width, h: d.height });
  * Resize so the long side is at most `longSide` (never upscales). Downscales in halving steps
  * for quality close to PIL's LANCZOS.
  */
-export function resizeLongSide(src: Drawable, longSide: number): AnyCanvas {
+export function resizeLongSide(src: Drawable, longSide: number, bg?: string, cpu = false): AnyCanvas {
   const { w, h } = sizeOf(src);
   const s = Math.min(1, longSide / Math.max(w, h));
-  return resizeTo(src, Math.max(1, Math.round(w * s)), Math.max(1, Math.round(h * s)));
+  return resizeTo(src, Math.max(1, Math.round(w * s)), Math.max(1, Math.round(h * s)), bg, cpu);
 }
 
-export function resizeTo(src: Drawable, W: number, H: number): AnyCanvas {
+/**
+ * One downscale chain: each side is made from the previous (larger) canvas instead of from the
+ * full-size bitmap, e.g. downscaleChain(bmp, [1600, 400]) draws 1600 from the bitmap and 400
+ * from the 1600 canvas. The canvases are CPU-backed (resize + encode + read back, no GPU round trip). With `bg` the first canvas is flattened onto that colour (transparent
+ * pixels), so the others are opaque too.
+ */
+export function downscaleChain(src: Drawable, sides: number[], bg?: string): AnyCanvas[] {
+  const out: AnyCanvas[] = [];
+  let cur: Drawable = src;
+  for (let i = 0; i < sides.length; i++) {
+    cur = resizeLongSide(cur, sides[i], i === 0 ? bg : undefined, true);
+    out.push(cur);
+  }
+  return out;
+}
+
+export function resizeTo(src: Drawable, W: number, H: number, bg?: string, cpu = false): AnyCanvas {
   let cur: Drawable = src;
   let { w, h } = sizeOf(src);
   while (w / 2 >= W && h / 2 >= H) {
     w = Math.round(w / 2);
     h = Math.round(h / 2);
     const c = makeCanvas(w, h);
-    ctx2d(c).drawImage(cur as CanvasImageSource, 0, 0, w, h);
+    ctx2d(c, cpu).drawImage(cur as CanvasImageSource, 0, 0, w, h);
     cur = c;
   }
   const out = makeCanvas(W, H);
-  ctx2d(out).drawImage(cur as CanvasImageSource, 0, 0, W, H);
+  const g = ctx2d(out, cpu);
+  if (bg) {
+    g.fillStyle = bg;
+    g.fillRect(0, 0, W, H);
+  }
+  g.drawImage(cur as CanvasImageSource, 0, 0, W, H);
   return out;
 }
 
@@ -151,19 +261,28 @@ export function getImageData(src: Drawable): ImageData {
   const { w, h } = sizeOf(src);
   if (src instanceof ImageBitmap || src instanceof HTMLImageElement) {
     const c = makeCanvas(w, h);
-    const g = ctx2d(c);
+    const g = ctx2d(c, true);
     g.drawImage(src, 0, 0);
     return g.getImageData(0, 0, w, h);
   }
   return ctx2d(src as AnyCanvas).getImageData(0, 0, w, h);
 }
 
+const HEX = Array.from({ length: 256 }, (_, i) => i.toString(16).padStart(2, "0"));
+export function hexOf(buf: ArrayBuffer): string {
+  const u = new Uint8Array(buf);
+  let out = "";
+  for (let i = 0; i < u.length; i++) out += HEX[u[i]];
+  return out;
+}
+
+/** SHA-256 hex of bytes already in memory (the desktop's sha256_file). */
+export const sha256HexBytes = (data: BufferSource): Promise<string> => timed("sha256", async () => hexOf(await crypto.subtle.digest("SHA-256", data)));
+
 /** SHA-256 hex of a blob (the desktop's sha256_file). */
 export const sha256Hex = (blob: Blob): Promise<string> => timed("sha256", () => sha256Raw(blob));
 async function sha256Raw(blob: Blob): Promise<string> {
-  const buf = await blob.arrayBuffer();
-  const h = await crypto.subtle.digest("SHA-256", buf);
-  return [...new Uint8Array(h)].map((b) => b.toString(16).padStart(2, "0")).join("");
+  return hexOf(await crypto.subtle.digest("SHA-256", await blob.arrayBuffer()));
 }
 
 export const IMAGE_EXTS = new Set(["jpg", "jpeg", "png", "heic", "heif", "webp", "bmp", "tif", "tiff", "gif", "avif"]);

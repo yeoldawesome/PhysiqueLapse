@@ -165,6 +165,16 @@ export function phashImage(src: Drawable): string {
   return phashFromRgba(id.data, id.width, id.height, 4);
 }
 
+/**
+ * phash of an already downscaled copy (the 400 px thumbnail canvas). Same pipeline, much less
+ * pixel traffic than reading the full-size image back: see scripts/bench/import-phash-parity.mjs
+ * (mean 0.13 bit / max 2 bits away from phashImage on real photos, ~1 ms instead of ~50 ms).
+ */
+export function phashFromCanvas(c: Drawable): string {
+  const id = getImageData(c);
+  return phashFromRgba(id.data, id.width, id.height, 4);
+}
+
 // ----------------------------------------------------------------------------- distance + index
 
 function popcount32(x: number): number {

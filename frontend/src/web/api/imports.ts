@@ -8,7 +8,7 @@
  * the router, so nothing is copied twice. Folder import / browsing are desktop-only (501).
  */
 import { blobs, db, now, type ImportSessionRow } from "../db";
-import { decode, isImageName, resizeLongSide, toJpeg } from "../imaging";
+import { ctx2d, decodeAt, isImageName, makeCanvas, toJpeg } from "../imaging";
 import { enqueue, jobToDict } from "../jobs";
 import { BlobReply, HttpError, route, type Req } from "../router";
 import { candidateOut, sessionOut } from "../schemas";
@@ -18,6 +18,18 @@ import { qInt } from "./core";
 export const MAX_UPLOAD_MB = 300;
 /** One PUT may carry a whole file (the web uploader sends Files directly). */
 export const CHUNK_SIZE = 1 << 30;
+
+/**
+ * Keep a picked file as a File handle in memory instead of copying it into IndexedDB first and
+ * reading it back when the import job runs (db.ts blobs.putLazy). Saves one write and one read
+ * per photo. The handle is copied into IndexedDB when the file must outlive the page: a
+ * near-duplicate / previously rejected file ("keep anyway", see ingestFile), or when the tab goes
+ * to the background. A reload while photos are still waiting loses those handles: the import
+ * reports them as missing and picking the same files again imports them (finished ones are
+ * recognised by their hash). Chunked uploads (partial files) are always stored.
+ */
+// Off: saves only ~1 ms/photo on desktop, and on iPhone a reload or tab kill would lose picked files still waiting.
+export const DIRECT_UPLOADS = false;
 
 const SAFE_PART = /[^\p{L}\p{N}\p{M}_.\- ()[\]&+,'@]+/gu;
 
@@ -119,7 +131,8 @@ route("POST", "/imports/upload-session/:sid/files", async (req) => {
     const f = files[i];
     const rel = safeRelpath(paths[i] ?? null, f.name || `file${i}`);
     const key = await freeKey(id, rel);
-    await blobs.put(key, asFile(f, rel, lm[i] || f.lastModified || 0));
+    if (DIRECT_UPLOADS) blobs.putLazy(key, asFile(f, rel, lm[i] || f.lastModified || 0));
+    else await blobs.put(key, asFile(f, rel, lm[i] || f.lastModified || 0));
     const items = getUploadItems(id);
     items.push({ id: randomHex(), rel_path: rel, size: f.size, received: f.size, last_modified_ms: lm[i] || 0, status: "complete", key });
     setUploadItems(id, items);
@@ -134,7 +147,7 @@ route("GET", "/imports/upload-session/:sid", (req) => {
   return { session: sessionOut(s), files: getUploadItems(s.id).map(itemOut) };
 });
 
-route("POST", "/imports/upload-session/:sid/files/init", (req) => {
+route("POST", "/imports/upload-session/:sid/files/init", async (req) => {
   const id = sid(req);
   openSession(id);
   const b = req.json<{ rel_path?: string; size?: number; last_modified?: number }>();
@@ -148,7 +161,21 @@ route("POST", "/imports/upload-session/:sid/files/init", (req) => {
   const lm = Number(b.last_modified ?? 0) || 0;
   const items = getUploadItems(id);
   const existing = items.find((i) => i.rel_path === rel && i.size === b.size && i.last_modified_ms === lm);
-  if (existing) return itemOut(existing); // resume (or already complete)
+  if (existing) {
+    if (existing.status === "complete" && existing.key && !(await blobs.has(existing.key))) {
+      // finished in an earlier page load, but only the in-memory handle was kept and the page was reloaded: send it again
+      existing.status = "open";
+      existing.received = 0;
+      existing.key = null;
+      setUploadItems(id, items);
+      const s = uploadSession(id);
+      const counts = { ...(s.counts ?? {}) };
+      counts.staged = Math.max(0, (counts.staged ?? 0) - 1);
+      s.counts = counts;
+      db.put("import_sessions", s);
+    }
+    return itemOut(existing); // resume (or already complete)
+  }
   const it: UploadItemRow = { id: randomHex(), rel_path: rel, size: b.size, received: 0, last_modified_ms: lm, status: "open", key: null };
   items.push(it);
   setUploadItems(id, items);
@@ -188,7 +215,8 @@ route("PUT", "/imports/upload-session/:sid/files/:item", async (req) => {
   it.received += chunk.size;
   if (it.received === it.size) {
     const key = await freeKey(id, it.rel_path);
-    await blobs.put(key, asFile(data, it.rel_path, it.last_modified_ms));
+    if (DIRECT_UPLOADS && data === chunk) blobs.putLazy(key, asFile(data, it.rel_path, it.last_modified_ms));
+    else await blobs.put(key, asFile(data, it.rel_path, it.last_modified_ms));
     if (data !== chunk) await blobs.delete(partKey);
     it.status = "complete";
     it.key = key;
@@ -296,9 +324,14 @@ route("GET", "/imports/candidates/:id/thumb", async (req) => {
     const src = c.file_path ? await blobs.get(c.file_path) : undefined;
     if (!src) throw new HttpError(404, "source file missing");
     try {
-      const bmp = await decode(src);
-      thumb = await toJpeg(resizeLongSide(bmp, THUMB_LONG_SIDE), 0.82);
-      bmp.close();
+      const bmp = await decodeAt(src, THUMB_LONG_SIDE); // decoded and scaled in one step
+      try {
+        const c = makeCanvas(bmp.width, bmp.height);
+        ctx2d(c, true).drawImage(bmp, 0, 0);
+        thumb = await toJpeg(c, 0.82);
+      } finally {
+        bmp.close();
+      }
     } catch (e) {
       throw new HttpError(415, `cannot render: ${(e as Error).message}`);
     }
@@ -312,15 +345,23 @@ route("DELETE", "/imports/:id", async (req) => {
   const sess = db.get("import_sessions", id);
   if (!sess) throw new HttpError(404, "import session not found");
   if (sess.status === "queued" || sess.status === "running") throw new HttpError(409, "import is still running");
-  // photos stay; ledger rows stay (unlinked). Web: the staged files of an upload go too
-  // (Snapchat imports keep theirs: the review queue still shows those candidates).
+  // photos stay; ledger rows stay (unlinked). Web: the staged files of an upload go too, except
+  // those the filter sent to review or rejected ("keep anyway" still needs them; Snapchat imports
+  // keep all of theirs).
   const staged = sess.kind === "upload" ? `staging/${id}/` : null;
+  const keep = new Set<string>();
   for (const c of db.where("candidates", (x) => x.session_id === id)) {
     c.session_id = null;
-    if (staged && c.file_path.startsWith(staged)) c.file_path = "";
+    if (staged && c.file_path.startsWith(staged)) {
+      if (["review", "auto_reject", "rejected"].includes(c.decision)) keep.add(c.file_path);
+      else c.file_path = "";
+    }
     db.put("candidates", c);
   }
-  if (staged) await blobs.deletePrefix(staged);
+  if (staged) {
+    if (keep.size) await blobs.deleteMany((await blobs.keys(staged)).filter((k) => !keep.has(k)));
+    else await blobs.deletePrefix(staged);
+  }
   db.delete("kv", uploadItemsKey(id));
   db.delete("import_sessions", id);
   return { deleted: id };

@@ -491,47 +491,96 @@ export const db = new Database();
  *   staging/{session_id}/{name}   files waiting to be imported (uploads, unzipped Snapchat photos)
  *   export/{export_id}      finished MP4 / GIF
  */
+/**
+ * Files the user picked, kept as File handles in memory instead of being copied into IndexedDB
+ * (see putLazy). They read and delete like stored blobs; persist() / persistAll() copy them into
+ * the store when they have to outlive the page (near-duplicates kept for "keep anyway", a tab
+ * that goes to the background).
+ */
+const lazy = new Map<string, Blob>();
+const inRange = (k: string, prefix: string) => k.startsWith(prefix);
+
 export const blobs = {
   async get(key: string): Promise<Blob | undefined> {
+    const l = lazy.get(key);
+    if (l) return l;
     return (await timed("idb.get", () => db.raw.get("blobs", key))) as Blob | undefined;
   },
   async put(key: string, blob: Blob): Promise<void> {
+    lazy.delete(key);
     await timed("idb.put", () => db.raw.put("blobs", blob, key));
+  },
+  /**
+   * Remember a picked file by handle only: no copy into IndexedDB (~1 ms to write and ~1 ms to read
+   * back per photo on desktop, much more on iPhone). Lost when the page is reloaded, unless
+   * persist() ran first (the page hiding or the file being kept for later does that).
+   */
+  putLazy(key: string, blob: Blob): void {
+    lazy.set(key, blob);
+  },
+  /** Copy a lazily held file into IndexedDB (no-op when it is already stored). */
+  async persist(key: string): Promise<void> {
+    const l = lazy.get(key);
+    if (!l) return;
+    await timed("idb.put", () => db.raw.put("blobs", l, key));
+    lazy.delete(key);
+  },
+  async persistAll(): Promise<void> {
+    if (!lazy.size) return;
+    const entries = [...lazy.entries()];
+    const tx = db.raw.transaction("blobs", "readwrite");
+    for (const [key, blob] of entries) void tx.store.put(blob, key);
+    await tx.done;
+    for (const [key, blob] of entries) if (lazy.get(key) === blob) lazy.delete(key);
+  },
+  get lazyCount(): number {
+    return lazy.size;
   },
   async putMany(entries: [string, Blob][]): Promise<void> {
     if (!entries.length) return;
+    for (const [key] of entries) lazy.delete(key);
     const tx = db.raw.transaction("blobs", "readwrite");
     for (const [key, blob] of entries) void tx.store.put(blob, key);
     await timed("idb.putMany", () => tx.done);
   },
   async has(key: string): Promise<boolean> {
-    return (await db.raw.getKey("blobs", key)) !== undefined;
+    return lazy.has(key) || (await db.raw.getKey("blobs", key)) !== undefined;
   },
   async delete(key: string): Promise<void> {
+    if (lazy.delete(key)) return;
     await db.raw.delete("blobs", key);
   },
   async deleteMany(keys: string[]): Promise<void> {
-    if (!keys.length) return;
+    const stored = keys.filter((k) => !lazy.delete(k));
+    if (!stored.length) return;
     const tx = db.raw.transaction("blobs", "readwrite");
-    for (const k of keys) void tx.store.delete(k);
+    for (const k of stored) void tx.store.delete(k);
     await tx.done;
   },
   /** Every key starting with `prefix` (e.g. "staging/3/"). */
   async keys(prefix: string): Promise<string[]> {
     const range = IDBKeyRange.bound(prefix, prefix + "￿");
-    return (await db.raw.getAllKeys("blobs", range)) as string[];
+    const stored = (await db.raw.getAllKeys("blobs", range)) as string[];
+    if (!lazy.size) return stored;
+    const out = new Set(stored);
+    for (const k of lazy.keys()) if (inRange(k, prefix)) out.add(k);
+    return [...out].sort();
   },
   async sizes(prefix: string): Promise<Map<string, number>> {
     const range = IDBKeyRange.bound(prefix, prefix + "￿");
     const tx = db.raw.transaction("blobs", "readonly");
     const [keys, values] = await Promise.all([tx.store.getAllKeys(range), tx.store.getAll(range)]);
     await tx.done;
-    return new Map((keys as string[]).map((key, i) => [key, (values[i] as Blob).size]));
+    const out = new Map((keys as string[]).map((key, i) => [key, (values[i] as Blob).size]));
+    for (const [k, b] of lazy) if (inRange(k, prefix)) out.set(k, b.size);
+    return out;
   },
   async deletePrefix(prefix: string): Promise<number> {
+    let n = 0;
+    for (const k of [...lazy.keys()]) if (inRange(k, prefix) && lazy.delete(k)) n++;
     const range = IDBKeyRange.bound(prefix, prefix + "￿");
     const tx = db.raw.transaction("blobs", "readwrite");
-    const n = await tx.store.count(range);
+    n += await tx.store.count(range);
     await tx.store.delete(range);
     await tx.done;
     return n;
@@ -548,6 +597,13 @@ export const blobs = {
     return n;
   },
 };
+
+// A tab that goes to the background (iOS may then freeze or discard it) first saves the picked files it only holds by handle.
+if (typeof document !== "undefined") {
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "hidden" && lazy.size) void blobs.persistAll().catch(() => undefined);
+  });
+}
 
 // ----------------------------------------------------------------------------- time helpers
 

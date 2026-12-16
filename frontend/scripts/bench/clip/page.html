@@ -1,0 +1,97 @@
+<!doctype html><meta charset=utf-8><body>
+<script type=module>
+import * as ort from "/ort/ort.all.min.mjs";
+window.ort = ort;
+ort.env.wasm.wasmPaths = "/ort/";
+ort.env.logLevel = "error";
+window.runCase = async function (c) {
+  // c: {model, ep:'wasm'|'webgpu', threads, batch, iters, proxy, graphOpt}
+  const out = { c, crossOriginIsolated, hc: navigator.hardwareConcurrency };
+  ort.env.wasm.numThreads = c.threads || 1;
+  ort.env.wasm.proxy = !!c.proxy;
+  const t0 = performance.now();
+  const buf = new Uint8Array(await (await fetch(c.model)).arrayBuffer());
+  out.fetchMs = performance.now() - t0;
+  const t1 = performance.now();
+  const opts = { graphOptimizationLevel: c.graphOpt || "all", executionProviders: [c.ep] };
+  if (c.extra) opts.extra = c.extra;
+  if (c.ep === "webgpu" && c.preferredLayout) opts.executionProviders = [{ name: "webgpu", preferredLayout: c.preferredLayout }];
+  let s;
+  try { s = await ort.InferenceSession.create(buf, opts); } catch (e) { out.error = "create: " + e; return out; }
+  out.createMs = performance.now() - t1;
+  const B = c.batch, n = B * 3 * 224 * 224;
+  const x = new Float32Array(n); for (let i = 0; i < n; i++) x[i] = Math.sin(i * 0.001) ;
+  const mk = () => new ort.Tensor("float32", c.proxy ? x.slice() : x, [B, 3, 224, 224]);
+  const name = s.inputNames[0];
+  const times = [];
+  let last = performance.now(), maxGap = 0;
+  const hb = setInterval(() => { const n = performance.now(); maxGap = Math.max(maxGap, n - last); last = n; }, 5);
+  try {
+    const w0 = performance.now();
+    let r = await s.run({ [name]: mk() });
+    out.firstRunMs = performance.now() - w0;
+    out.emb0 = Array.from(r[s.outputNames[0]].data.slice(0, 8));
+    for (let i = 0; i < (c.iters || 5); i++) {
+      const a = performance.now();
+      r = await s.run({ [name]: mk() });
+      times.push(performance.now() - a);
+    }
+  } catch (e) { out.error = "run: " + e; return out; }
+  clearInterval(hb); out.maxGap = Math.round(maxGap);
+  times.sort((a, b) => a - b);
+  if (c.seq) {
+    out.seq = [];
+    for (const b of c.seq) {
+      const xx = new Float32Array(b * 3 * 224 * 224); for (let i = 0; i < xx.length; i++) xx[i] = Math.sin(i * 0.001);
+      const a = performance.now();
+      await s.run({ [name]: new ort.Tensor("float32", xx, [b, 3, 224, 224]) });
+      out.seq.push([b, Math.round(performance.now() - a)]);
+    }
+  }
+  out.times = times;
+  out.medianBatchMs = times[times.length >> 1];
+  out.msPerImage = out.medianBatchMs / B;
+  await s.release?.();
+  return out;
+};
+// A/B: alternate runs of two configurations (same page, same load): c.variants = [{name, model, ep, extra, threads...}]
+window.runAB = async function (c) {
+  const B = c.batch, out = { c };
+  ort.env.wasm.numThreads = c.threads || 1;
+  const sess = [];
+  for (const v of c.variants) {
+    const buf = new Uint8Array(await (await fetch(v.model)).arrayBuffer());
+    const s = await ort.InferenceSession.create(buf, { graphOptimizationLevel: "all", executionProviders: [v.ep], extra: v.extra });
+    sess.push({ v, s, t: [] });
+  }
+  const n = B * 3 * 224 * 224;
+  const x = new Float32Array(n); for (let i = 0; i < n; i++) x[i] = Math.sin(i * 0.001);
+  for (let r = -1; r < c.rounds; r++)
+    for (const e of sess) {
+      const a = performance.now();
+      await e.s.run({ [e.s.inputNames[0]]: new ort.Tensor("float32", x.slice(), [B, 3, 224, 224]) });
+      if (r >= 0) e.t.push(performance.now() - a);
+    }
+  out.res = sess.map((e) => { const t = e.t.sort((a, b) => a - b); return { name: e.v.name, medianBatchMs: Math.round(t[t.length >> 1]), msPerImage: +(t[t.length >> 1] / B).toFixed(1), min: Math.round(t[0] / B) }; });
+  return out;
+};
+// Parity: embed a tensor dump with one configuration; returns the raw embeddings (float32, [N, D]) as a plain array.
+window.runTensors = async function (c) {
+  ort.env.wasm.numThreads = c.threads || 1;
+  ort.env.wasm.proxy = !!c.proxy;
+  const buf = new Uint8Array(await (await fetch(c.model)).arrayBuffer());
+  const s = await ort.InferenceSession.create(buf, { graphOptimizationLevel: "all", executionProviders: [c.ep], extra: c.extra });
+  const all = new Float32Array(await (await fetch(c.tensors)).arrayBuffer());
+  const per = 3 * 224 * 224, N = all.length / per, B = c.batch || 8;
+  let out = null; const t0 = performance.now();
+  for (let i = 0; i < N; i += B) {
+    const n = Math.min(B, N - i);
+    const r = await s.run({ [s.inputNames[0]]: new ort.Tensor("float32", all.slice(i * per, (i + n) * per), [n, 3, 224, 224]) });
+    const d = r[s.outputNames[0]].data; const D = d.length / n;
+    out ??= new Float32Array(N * D);
+    out.set(d, i * D);
+  }
+  return { ms: performance.now() - t0, N, emb: Array.from(out) };
+};
+window.ready = true;
+</script>

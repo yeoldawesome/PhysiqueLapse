@@ -1,11 +1,12 @@
 /** Abs group (port of api/abs.py) + the detect_abs and render_closeups jobs. */
 import { db } from "../db";
+import { fusedJob } from "../services/checks";
 import { enqueue, jobToDict, registerJob } from "../jobs";
 import { route } from "../router";
-import { absSequence, absSummary, ensureCloseup as ensureAbs, jobDetectAbs } from "../services/abs_view";
+import { absSequence, absSummary, ensureCloseup as ensureAbs } from "../services/abs_view";
 import { ensureCloseup as ensureFace } from "../services/face_view";
 
-registerJob("detect_abs", { lane: "cv", title: "Find visible abs" }, jobDetectAbs);
+registerJob("detect_abs", { lane: "cv", title: "Find visible abs" }, (ctx, params) => fusedJob("detect_abs", ctx, params));
 
 /**
  * After a manual abs/face toggle or a flip (api/core.ts): render the close-ups of the photos that

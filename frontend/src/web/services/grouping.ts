@@ -14,35 +14,19 @@ import { db, now, type PhotoRow, type PoseCategoryRow } from "../db";
 import { registerJob, type JobContext } from "../jobs";
 import { apiPath } from "../router";
 import { loadSettings, saveSettings } from "../settings";
-import { anchors, JOINT_FIT_WEIGHTS, npSum } from "./align";
+import { anchors, npSum } from "./align";
+import { distanceMatrixParallel, mirrorUpper, PARALLEL_MIN } from "./group_parallel";
 import { loadForPhoto, pointsDict, VIS, type PointsDict } from "./landmarks";
 
-export const JOINTS = Object.keys(JOINT_FIT_WEIGHTS);
-const NJ = JOINTS.length; // 13
-export const UPPER_BODY_POINTS = ["left_shoulder", "right_shoulder", "left_elbow", "right_elbow", "left_wrist", "right_wrist"];
-const UPPER_BODY_IDX = UPPER_BODY_POINTS.map((n) => JOINTS.indexOf(n));
-const SHOULDER_IDX = ["left_shoulder", "right_shoulder"].map((n) => JOINTS.indexOf(n));
-const GROUPING_WEIGHTS: Record<string, number> = { ...JOINT_FIT_WEIGHTS, left_hip: 0.2, right_hip: 0.2 };
-const WEIGHTS = Float64Array.from(JOINTS.map((n) => GROUPING_WEIGHTS[n]));
+import { NJ, JOINTS, UPPER_BODY_POINTS, FAR, FACE_PENALTY, FACING_WEIGHT, DEG2RAD, buildFullCache, distanceRowInto, fitErrorsInto, pairErrors, pairErrorsFull, viewPenalty, type PoseSet } from "./group_kernel";
+export { JOINTS, UPPER_BODY_POINTS, FAR, FACE_PENALTY, FACING_WEIGHT, fitErrorsInto, pairErrors, pairErrorsFull, buildFullCache, type PoseSet };
 export const UPPER_BODY_SCALE_FACTOR = 2.3;
-export const FAR = 1.0;
-export const FACE_PENALTY = 0.4;
-export const FACING_WEIGHT = 0.6;
 const FACE_POINTS = ["nose", "left_eye", "right_eye"];
 export const UNGROUPED = "Ungrouped";
 export const DEFAULT_THRESHOLD = 0.15;
 export const DEFAULT_MIN_SIZE = 20;
 export const DEFAULT_FRAMING_ZOOM = 0.25;
 
-/** Photos' joints in flat typed arrays: pts[(i * NJ + k) * 2 + c], vis[i * NJ + k]. */
-export interface PoseSet {
-  ids: number[];
-  pts: Float64Array;
-  vis: Uint8Array;
-  torso: Float64Array;
-  face: Uint8Array;
-  facing: Float64Array;
-}
 
 function faceTerms(pts: PointsDict, torso: number): [boolean, number] {
   const shown = FACE_POINTS.filter((n) => pts[n].visibility >= VIS).length >= 2;
@@ -110,124 +94,43 @@ export function loadPoints(ids: number[]): PoseSet {
   return poseSetFrom(entries);
 }
 
-// ----------------------------------------------------------------------------- fit errors
-
-const DEG2RAD = Math.PI / 180.0;
-
-// scratch (no allocation per pair)
-const wS = new Float64Array(NJ);
-const sc0 = new Float64Array(NJ);
-const sc1 = new Float64Array(NJ);
-const dc0 = new Float64Array(NJ);
-const dc1 = new Float64Array(NJ);
-const tmp = new Float64Array(NJ);
-
-/** numpy pairwise sum of 13 values: 8 partial sums combined as a tree, then the rest in order. */
-function pw13(a: Float64Array): number {
-  let res = a[0] + a[1] + (a[2] + a[3]) + (a[4] + a[5] + (a[6] + a[7]));
-  res += a[8];
-  res += a[9];
-  res += a[10];
-  res += a[11];
-  res += a[12];
-  return res;
-}
-
-/**
- * Upper-body-weighted fit error of photo `si` of `src` onto every photo of `dst` (in dst's
- * upper-body scale units), written to out[0..dst.n).
- */
-export function fitErrorsInto(src: PoseSet, si: number, dst: PoseSet, clampDeg: number, out: Float64Array): void {
-  const n = dst.ids.length;
-  const sp = src.pts;
-  const sv = src.vis;
-  const dp = dst.pts;
-  const dv = dst.vis;
-  const so = si * NJ;
-  const lim = clampDeg * DEG2RAD;
-  for (let j = 0; j < n; j++) {
-    const dO = j * NJ;
-    let ub = 0;
-    let sh = 0;
-    for (let k = 0; k < NJ; k++) {
-      const m = sv[so + k] & dv[dO + k];
-      wS[k] = WEIGHTS[k] * m;
-    }
-    for (const k of UPPER_BODY_IDX) ub += sv[so + k] & dv[dO + k];
-    for (const k of SHOULDER_IDX) sh += sv[so + k] & dv[dO + k];
-    const total = pw13(wS);
-    const torso = dst.torso[j];
-    const ok = ub >= 3 && sh >= 1 && total > 0 && Number.isFinite(torso) && torso > 1e-6;
-    const safe = total > 0 ? total : 1.0;
-    // weighted means: sequential sums (numpy reduces the middle axis of (n, 13, 2) in order)
-    let smx = 0, smy = 0, dmx = 0, dmy = 0;
-    for (let k = 0; k < NJ; k++) {
-      const w = wS[k];
-      smx += w * sp[(so + k) * 2];
-      smy += w * sp[(so + k) * 2 + 1];
-      dmx += w * dp[(dO + k) * 2];
-      dmy += w * dp[(dO + k) * 2 + 1];
-    }
-    smx /= safe;
-    smy /= safe;
-    dmx /= safe;
-    dmy /= safe;
-    for (let k = 0; k < NJ; k++) {
-      sc0[k] = sp[(so + k) * 2] - smx;
-      sc1[k] = sp[(so + k) * 2 + 1] - smy;
-      dc0[k] = dp[(dO + k) * 2] - dmx;
-      dc1[k] = dp[(dO + k) * 2 + 1] - dmy;
-    }
-    for (let k = 0; k < NJ; k++) tmp[k] = wS[k] * (sc0[k] * dc0[k] + sc1[k] * dc1[k]);
-    const a = pw13(tmp);
-    for (let k = 0; k < NJ; k++) tmp[k] = wS[k] * (sc0[k] * dc1[k] - sc1[k] * dc0[k]);
-    const b = pw13(tmp);
-    for (let k = 0; k < NJ; k++) tmp[k] = wS[k] * (sc0[k] * sc0[k] + sc1[k] * sc1[k]);
-    const variance = pw13(tmp);
-    let theta = Math.atan2(b, a);
-    if (theta < -lim) theta = -lim;
-    else if (theta > lim) theta = lim;
-    const c = Math.cos(theta);
-    const s = Math.sin(theta);
-    for (let k = 0; k < NJ; k++) {
-      const rx = c * sc0[k] - s * sc1[k];
-      const ry = s * sc0[k] + c * sc1[k];
-      tmp[k] = wS[k] * (rx * dc0[k] + ry * dc1[k]);
-    }
-    const scale = pw13(tmp) / (variance > 1e-9 ? variance : 1.0);
-    for (let k = 0; k < NJ; k++) {
-      const rx = c * sc0[k] - s * sc1[k];
-      const ry = s * sc0[k] + c * sc1[k];
-      const dx = scale * rx - dc0[k];
-      const dy = scale * ry - dc1[k];
-      tmp[k] = wS[k] * (dx * dx + dy * dy);
-    }
-    const err = Math.sqrt(pw13(tmp) / safe) / (ok ? torso : 1.0);
-    out[j] = ok ? (err < FAR || Number.isNaN(err) ? err : FAR) : FAR;
-  }
-}
-
-/** Extra distance between photo i and photo j for front/back and facing direction. */
-function viewPenalty(faceI: number, facingI: number, faceJ: number, facingJ: number): number {
-  const pen = faceJ !== faceI ? FACE_PENALTY : 0.0;
-  const both = faceJ && faceI && Number.isFinite(facingJ) && Number.isFinite(facingI);
-  return pen + (both ? FACING_WEIGHT * Math.abs(facingJ - facingI) : 0.0);
-}
-
 /**
  * Symmetric distances (n x n, row-major): the mean of fitting each photo onto the other plus
  * the view penalty, capped at FAR. `tick` is awaited after every row (yield to the UI / cancel).
  */
 export async function distanceMatrix(ps: PoseSet, clampDeg: number, tick?: (row: number, n: number) => Promise<void> | void): Promise<Float64Array> {
+  // many photos: spread the rows over workers (same kernel, same numbers); fewer, or no workers: in this thread
+  if (ps.ids.length >= PARALLEL_MIN) {
+    const par = await distanceMatrixParallel(ps, clampDeg, tick);
+    if (par) return par;
+  }
+  return distanceMatrixSingle(ps, clampDeg, tick);
+}
+
+/** The same matrix computed in this thread. */
+export async function distanceMatrixSingle(ps: PoseSet, clampDeg: number, tick?: (row: number, n: number) => Promise<void> | void): Promise<Float64Array> {
+  const n = ps.ids.length;
+  const D = new Float64Array(n * n);
+  const two = new Float64Array(2);
+  const fc = buildFullCache(ps);
+  const lim = clampDeg * DEG2RAD;
+  for (let i = 0; i < n; i++) {
+    distanceRowInto(ps, n, fc, lim, clampDeg, i, D, i * n, two);
+    if (tick) await tick(i, n);
+  }
+  mirrorUpper(D, n);
+  return D;
+}
+
+/** The straightforward version (every ordered pair through fitErrorsInto): the reference the fast one is tested against. */
+export function distanceMatrixReference(ps: PoseSet, clampDeg: number): Float64Array {
   const n = ps.ids.length;
   const E = new Float64Array(n * n);
   const row = new Float64Array(n);
   for (let i = 0; i < n; i++) {
     fitErrorsInto(ps, i, ps, clampDeg, row);
     E.set(row, i * n);
-    if (tick) await tick(i, n);
   }
-  // symmetrize in place (saves a second n x n matrix on phones)
   const D = E;
   for (let i = 0; i < n; i++) {
     D[i * n + i] = 0.0;
@@ -286,6 +189,78 @@ export function clearCache(): void {
 
 // ----------------------------------------------------------------------------- clustering
 
+/**
+ * Average-linkage merges by scipy's nearest-neighbour chain (same algorithm, same tie
+ * handling: ascending scan, strict less-than). Returns merges [x, y, height] in the order found;
+ * x and y are the slots (lowest original index of each side) as scipy records them before sorting.
+ *
+ * Works on a full row-major copy of D so the row of the chain tip is scanned contiguously, and on
+ * a sorted list of the live slots so merged-away slots cost nothing. O(n^2) total.
+ */
+export function averageLinkage(D: Float64Array, n: number): [number, number, number][] {
+  const d = new Float64Array(D.subarray(0, n * n));
+  const size = new Int32Array(n).fill(1);
+  const live = new Int32Array(n);
+  for (let i = 0; i < n; i++) live[i] = i;
+  let m = n;
+  const chain = new Int32Array(n);
+  let chainLen = 0;
+  const Z: [number, number, number][] = [];
+  for (let k = 0; k < n - 1; k++) {
+    if (chainLen === 0) {
+      chainLen = 1;
+      chain[0] = live[0];
+    }
+    let x = 0;
+    let y = 0;
+    let currentMin = Infinity;
+    for (;;) {
+      x = chain[chainLen - 1];
+      const row = x * n;
+      if (chainLen > 1) {
+        y = chain[chainLen - 2];
+        currentMin = d[row + y];
+      } else currentMin = Infinity;
+      for (let t = 0; t < m; t++) {
+        const i = live[t];
+        if (i === x) continue;
+        const dist = d[row + i];
+        if (dist < currentMin) {
+          currentMin = dist;
+          y = i;
+        }
+      }
+      if (chainLen > 1 && y === chain[chainLen - 2]) break;
+      chain[chainLen] = y;
+      chainLen++;
+    }
+    chainLen -= 2;
+    if (x > y) [x, y] = [y, x];
+    const nx = size[x];
+    const ny = size[y];
+    Z.push([x, y, currentMin]);
+    size[x] = 0;
+    size[y] = nx + ny;
+    // drop slot x from the live list
+    let p = 0;
+    while (live[p] !== x) p++;
+    live.copyWithin(p, p + 1, m);
+    m--;
+    const xr = x * n;
+    const yr = y * n;
+    const tot = nx + ny;
+    for (let t = 0; t < m; t++) {
+      const i = live[t];
+      if (i === y) continue;
+      const v = (nx * d[xr + i] + ny * d[yr + i]) / tot;
+      d[yr + i] = v;
+      d[i * n + y] = v;
+    }
+  }
+  return Z;
+}
+
+/** The scipy-style condensed-matrix version (the original port); kept as the reference for tests and benchmarks. */
 /** scipy's condensed index of pair (i, j), i < j. */
 const cidx = (n: number, i: number, j: number) => n * i - (i * (i + 1)) / 2 + (j - i - 1);
 
@@ -294,7 +269,7 @@ const cidx = (n: number, i: number, j: number) => n * i - (i * (i + 1)) / 2 + (j
  * handling). Returns merges [x, y, height] in the order found; x and y are the slots (lowest
  * original index of each side) as scipy records them before sorting.
  */
-export function averageLinkage(D: Float64Array, n: number): [number, number, number][] {
+export function averageLinkageReference(D: Float64Array, n: number): [number, number, number][] {
   const d = new Float64Array((n * (n - 1)) / 2);
   for (let i = 0; i < n; i++) for (let j = i + 1; j < n; j++) d[cidx(n, i, j)] = D[i * n + j];
   const size = new Int32Array(n).fill(1);
@@ -350,6 +325,7 @@ export function averageLinkage(D: Float64Array, n: number): [number, number, num
   }
   return Z;
 }
+
 
 /**
  * fcluster(Z, t, criterion="distance"): flat clusters whose members merge at heights <= t.

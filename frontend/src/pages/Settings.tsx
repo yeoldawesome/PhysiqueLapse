@@ -691,6 +691,11 @@ export default function Settings() {
           <Field label="Process uploads automatically" hint="landmarks, pose and alignment for newly uploaded photos">
             <Toggle checked={draft.auto_process_uploads ?? false} onChange={(v) => set("auto_process_uploads", v)} />
           </Field>
+          {IS_WEB && (
+            <Field label="Filter uploads for physique photos" hint="photos that don't look like physique shots go to the review queue instead of the library">
+              <Toggle checked={draft.filter_uploads ?? true} onChange={(v) => set("filter_uploads", v)} />
+            </Field>
+          )}
           <Field label="Skip near-duplicates">
             <Toggle checked={draft.skip_near_duplicates} onChange={(v) => set("skip_near_duplicates", v)} />
           </Field>
@@ -708,7 +713,7 @@ export default function Settings() {
         </section>
 
         <section className="card grid grid-cols-2 gap-4 p-4 md:grid-cols-4">
-          <h2 className="col-span-full font-medium">Snapchat physique filter</h2>
+          <h2 className="col-span-full font-medium">Physique filter (Snapchat{IS_WEB ? " and uploads" : ""})</h2>
           <NumberField label="Auto-accept ≥" value={draft.filter_accept} step={0.05} onChange={(v) => set("filter_accept", v)} />
           <NumberField label="Auto-reject <" value={draft.filter_reject} step={0.05} onChange={(v) => set("filter_reject", v)} />
           <NumberField label="CLIP weight" value={draft.filter_clip_weight} step={0.05} onChange={(v) => set("filter_clip_weight", v)} />

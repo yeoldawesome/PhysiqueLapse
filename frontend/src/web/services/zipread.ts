@@ -122,11 +122,53 @@ export class ZipReader {
     return e.offset + 30 + u16(hv, 26) + u16(hv, 28);
   }
 
-  /** The entry's bytes, uncompressed. Large deflated entries are inflated in 4 MB slices. */
-  async read(e: ZipEntry, maxOutputBytes = Number.POSITIVE_INFINITY): Promise<Uint8Array> {
+  /** Bytes to fetch from the local header offset so header + data usually arrive in one read. */
+  private span(e: ZipEntry): number {
+    return 30 + e.name.length * 3 + 64 + e.compressedSize;
+  }
+
+  /** The compressed bytes of `e` out of `raw` (which starts at e.offset), or null when raw is too short. */
+  private payload(e: ZipEntry, raw: Uint8Array): Uint8Array | null {
+    if (raw.length < 30) return null;
+    const hv = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
+    if (u32(hv, 0) !== 0x04034b50) throw new Error(`broken local header for ${e.name}`);
+    const start = 30 + u16(hv, 26) + u16(hv, 28);
+    return start + e.compressedSize <= raw.length ? raw.subarray(start, start + e.compressedSize) : null;
+  }
+
+  private check(e: ZipEntry, maxOutputBytes: number): void {
     if (!Number.isSafeInteger(e.size) || e.size < 0) throw new Error(`${e.name}: invalid uncompressed size`);
     if (e.size > maxOutputBytes) throw new Error(`${e.name}: uncompressed entry exceeds the ${maxOutputBytes}-byte limit`);
     if (!Number.isSafeInteger(e.compressedSize) || e.compressedSize < 0) throw new Error(`${e.name}: invalid compressed size`);
+    if (e.offset + 30 + e.compressedSize > this.blob.size) throw new Error(`${e.name}: compressed entry extends beyond the archive`);
+  }
+
+  /** Uncompress the whole compressed bytes of an entry (<= 16 MB compressed). */
+  private unpack(e: ZipEntry, comp: Uint8Array): Uint8Array {
+    if (e.method === 0) {
+      if (comp.length !== e.size) throw new Error(`${e.name}: uncompressed size does not match the ZIP directory`);
+      return comp;
+    }
+    if (e.method !== 8) throw new Error(`${e.name}: unsupported compression method ${e.method}`);
+    const out = timed("inflate", () => inflateSync(comp, e.size ? { out: new Uint8Array(e.size) } : undefined));
+    if (out.length !== e.size) throw new Error(`${e.name}: uncompressed size does not match the ZIP directory`);
+    return out;
+  }
+
+  /** The entry's bytes, uncompressed. Large deflated entries are inflated in 4 MB slices. */
+  async read(e: ZipEntry, maxOutputBytes = Number.POSITIVE_INFINITY): Promise<Uint8Array> {
+    this.check(e, maxOutputBytes);
+    if (e.compressedSize <= 16 << 20) {
+      // header and data in one read (the old path did two sequential blob reads per entry)
+      const raw = await bytesOf(this.blob, e.offset, Math.min(this.blob.size, e.offset + this.span(e)));
+      let comp = this.payload(e, raw);
+      if (!comp) {
+        const start = await this.dataStart(e);
+        if (start + e.compressedSize > this.blob.size) throw new Error(`${e.name}: compressed entry extends beyond the archive`);
+        comp = await bytesOf(this.blob, start, start + e.compressedSize);
+      }
+      return this.unpack(e, comp);
+    }
     const start = await this.dataStart(e);
     if (start + e.compressedSize > this.blob.size) throw new Error(`${e.name}: compressed entry extends beyond the archive`);
     if (e.method === 0) {
@@ -135,12 +177,6 @@ export class ZipReader {
       return out;
     }
     if (e.method !== 8) throw new Error(`${e.name}: unsupported compression method ${e.method}`);
-    if (e.compressedSize <= 16 << 20) {
-      const comp = await bytesOf(this.blob, start, start + e.compressedSize);
-      const out = timed("inflate", () => inflateSync(comp, e.size ? { out: new Uint8Array(e.size) } : undefined));
-      if (out.length !== e.size) throw new Error(`${e.name}: uncompressed size does not match the ZIP directory`);
-      return out;
-    }
     const chunks: Uint8Array[] = [];
     let total = 0;
     const inf = new Inflate((chunk) => {
@@ -163,6 +199,46 @@ export class ZipReader {
       q += c.length;
     }
     return out;
+  }
+
+  /**
+   * Read many entries with few blob reads: entries that sit close together in the archive are
+   * fetched as one slice (up to `maxRunBytes`, gaps up to `maxGapBytes`, e.g. a skipped video
+   * between two photos is not read when it is bigger than the gap), and the next slice is
+   * fetched while `each` works on the current one. Entries are visited in archive order.
+   * Memory held: about two slices.
+   */
+  async readMany(
+    entries: ZipEntry[],
+    each: (e: ZipEntry, data: Uint8Array) => Promise<void> | void,
+    opts: { maxRunBytes?: number; maxGapBytes?: number; maxOutputBytes?: number } = {},
+  ): Promise<void> {
+    const maxRun = opts.maxRunBytes ?? 8 << 20;
+    const maxGap = opts.maxGapBytes ?? 256 << 10;
+    const maxOut = opts.maxOutputBytes ?? Number.POSITIVE_INFINITY;
+    const sorted = [...entries].sort((a, b) => a.offset - b.offset);
+    const runs: { from: number; to: number; items: ZipEntry[] }[] = [];
+    for (const e of sorted) {
+      this.check(e, maxOut);
+      const end = Math.min(this.blob.size, e.offset + this.span(e));
+      const last = runs[runs.length - 1];
+      if (last && e.compressedSize <= maxRun && last.items[0].compressedSize <= maxRun && e.offset - last.to <= maxGap && end - last.from <= maxRun) {
+        last.items.push(e);
+        last.to = Math.max(last.to, end);
+      } else runs.push({ from: e.offset, to: end, items: [e] });
+    }
+    const fetchRun = (r: (typeof runs)[number]) => (r.items.length === 1 && r.items[0].compressedSize > maxRun ? null : bytesOf(this.blob, r.from, r.to));
+    let next = runs.length ? fetchRun(runs[0]) : null;
+    for (let i = 0; i < runs.length; i++) {
+      const run = runs[i];
+      const raw = next ? await next : null;
+      next = i + 1 < runs.length ? fetchRun(runs[i + 1]) : null;
+      for (const e of run.items) {
+        let comp: Uint8Array | null = null;
+        if (raw) comp = this.payload(e, raw.subarray(e.offset - run.from));
+        await each(e, comp ? this.unpack(e, comp) : await this.read(e, maxOut));
+      }
+    }
   }
 }
 

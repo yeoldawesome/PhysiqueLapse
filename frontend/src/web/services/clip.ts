@@ -9,8 +9,15 @@
  * which is downloaded only the first time custom prompts are used; when it is not deployed the
  * default prompts are used instead (`usedDefaultPrompts` tells the caller).
  *
- * ONNX Runtime Web runs on WebAssembly (SIMD; threads when the page is cross-origin isolated).
- * Model bytes are kept in Cache Storage so the ~90 MB download happens once.
+ * ONNX Runtime Web runs on WebGPU when the browser has a real GPU adapter (the same int8w file:
+ * ~25x faster per image than WebAssembly) and on WebAssembly otherwise (SIMD; several threads
+ * when the page is cross-origin isolated, which public/sw.js arranges). Inference runs in ONNX
+ * Runtime's own worker (env.wasm.proxy), so the page stays responsive and the next batch is
+ * preprocessed while the current one runs. Model bytes are kept in Cache Storage so the
+ * ~90 MB download happens once.
+ *
+ * Besides positiveProbability() (unchanged), `scoreImageSets` embeds the images once and scores
+ * them against any number of prompt sets (abs / sleeves / face / filter).
  */
 import type * as OrtNS from "onnxruntime-web";
 import { gunzipSync, strFromU8 } from "fflate";
@@ -110,15 +117,64 @@ export function setClipAssets(a: Assets, ort?: Ort): void {
 
 let ortP: Promise<Ort> | null = null;
 
+/** Benchmark / support overrides (localStorage): pl-clip-ep = wasm | webgpu, pl-clip-threads = n, pl-clip-proxy = 0 | 1. */
+function override(key: string): string | null {
+  try {
+    return typeof localStorage !== "undefined" ? localStorage.getItem(key) : null;
+  } catch {
+    return null;
+  }
+}
+
+/** WebAssembly threads: only possible when cross-origin isolated (SharedArrayBuffer). */
+export function wasmThreads(): number {
+  const o = Number(override("pl-clip-threads"));
+  if (o >= 1) return o;
+  const iso = typeof crossOriginIsolated !== "undefined" && crossOriginIsolated;
+  if (!iso) return 1;
+  return Math.max(1, Math.min(WASM_MAX_THREADS, navigator.hardwareConcurrency || 1));
+}
+const WASM_MAX_THREADS = 4;
+
+/**
+ * Once the WebGPU backend is initialised, ONNX Runtime Web's WebAssembly module allows one
+ * create() / run() at a time ("Session already started" / "Session mismatch" otherwise) across
+ * ALL sessions, including the WebAssembly-only face models in people.ts. The jobs (abs, sleeves,
+ * faces, people, filter) run concurrently, so every create / run goes through one FIFO queue.
+ */
+function serializeRuns(ort: Ort): void {
+  const IS = ort.InferenceSession as unknown as {
+    create: (...a: unknown[]) => Promise<unknown>;
+    prototype: { run: (...a: unknown[]) => Promise<unknown> };
+    __plSerial?: boolean;
+  };
+  if (IS.__plSerial) return;
+  IS.__plSerial = true;
+  let tail: Promise<unknown> = Promise.resolve();
+  const exclusive = <T>(fn: () => Promise<T>): Promise<T> => {
+    const p = tail.then(fn, fn);
+    tail = p.catch(() => undefined);
+    return p;
+  };
+  const create = IS.create.bind(IS);
+  IS.create = (...a: unknown[]) => exclusive(() => create(...a));
+  const run = IS.prototype.run;
+  IS.prototype.run = function (this: unknown, ...a: unknown[]) {
+    return exclusive(() => run.apply(this, a));
+  };
+}
+
 /** onnxruntime-web, configured once (wasm files from public/ort, never a CDN). */
 export function getOrt(): Promise<Ort> {
   if (ortOverride) return Promise.resolve(ortOverride);
   ortP ??= (async () => {
     const ort = (await import("onnxruntime-web")) as unknown as Ort;
     ort.env.wasm.wasmPaths = `${BASE}ort/`;
-    const iso = typeof crossOriginIsolated !== "undefined" && crossOriginIsolated;
-    ort.env.wasm.numThreads = iso ? Math.min(4, navigator.hardwareConcurrency || 1) : 1;
+    ort.env.wasm.numThreads = wasmThreads();
+    // ONNX Runtime's worker: inference (and the main-thread-blocking kernel dispatch of the GPU backend) leaves the page
+    ort.env.wasm.proxy = override("pl-clip-proxy") !== "0" && typeof Worker !== "undefined";
     ort.env.logLevel = "error";
+    serializeRuns(ort);
     return ort;
   })();
   return ortP;
@@ -160,20 +216,64 @@ export interface LoadedSession {
   device: string;
 }
 
+/** A real GPU adapter (not a software rasteriser, which would be slower than WebAssembly), or null. */
+async function gpuAdapter(): Promise<boolean> {
+  try {
+    const gpu = (navigator as unknown as { gpu?: { requestAdapter(o?: object): Promise<GpuAdapterLike | null> } }).gpu;
+    if (!gpu) return false;
+    const a = await gpu.requestAdapter({ powerPreference: "high-performance" });
+    if (!a || a.isFallbackAdapter) return false;
+    const i = a.info ?? {};
+    return !/swiftshader|llvmpipe|software|lavapipe/i.test(`${i.vendor} ${i.architecture} ${i.device} ${i.description}`);
+  } catch {
+    return false;
+  }
+}
+interface GpuAdapterLike {
+  isFallbackAdapter?: boolean;
+  info?: { vendor?: string; architecture?: string; device?: string; description?: string };
+}
+
+let gpuBroken = false;
+
+// DequantizeLinear on constant int8 weights would otherwise run on every inference (QDQ fusion keeps it);
+// without the fusion ONNX Runtime folds it once at load: float32 maths, ~1.4-2x faster on WebAssembly.
+const WASM_OPTS = { extra: { session: { disable_quant_qdq: "1" } } };
+
 async function createSession(bytes: Uint8Array, preferGpu: boolean): Promise<LoadedSession> {
   const ort = await getOrt();
   const opts: OrtNS.InferenceSession.SessionOptions = { graphOptimizationLevel: "all" };
-  const gpuOk = preferGpu && typeof navigator !== "undefined" && "gpu" in navigator && !ortOverride;
+  const ep = override("pl-clip-ep");
+  const gpuOk = preferGpu && !gpuBroken && ep !== "wasm" && !ortOverride && (await gpuAdapter());
   if (gpuOk) {
     try {
-      const s = await ort.InferenceSession.create(bytes, { ...opts, executionProviders: ["webgpu", "wasm"] });
+      const s = await ort.InferenceSession.create(bytes.slice(), { ...opts, executionProviders: ["webgpu"] });
+      await validateGpu(ort, s);
       return { session: s, device: "WebGPU" };
     } catch (e) {
       console.warn("[clip] WebGPU session failed, using WebAssembly", e);
+      gpuBroken = true;
     }
   }
-  const s = await ort.InferenceSession.create(bytes, { ...opts, executionProviders: ["wasm"] });
+  const wopts = ortOverride ? opts : { ...opts, ...WASM_OPTS };
+  const s = await ort.InferenceSession.create(bytes, { ...wopts, executionProviders: ["wasm"] });
   return { session: s, device: "WebAssembly" };
+}
+
+/** First run on the GPU: compiles the shaders now (not in the middle of a job) and proves the output is sane. */
+async function validateGpu(ort: Ort, s: OrtNS.InferenceSession): Promise<void> {
+  const cfg = await clipConfig();
+  const sz = cfg.image_size;
+  const x = new Float32Array(BATCH * 3 * sz * sz);
+  for (let i = 0; i < x.length; i += 7) x[i] = Math.sin(i * 0.001);
+  const r = await timed("clip.warmup", () => s.run({ [s.inputNames[0]]: new ort.Tensor("float32", x, [BATCH, 3, sz, sz]) }));
+  const f = r[s.outputNames[0]].data as Float32Array;
+  let norm = 0;
+  for (let i = 0; i < f.length; i++) {
+    if (!Number.isFinite(f[i])) throw new Error("WebGPU produced non-finite values");
+    norm += f[i] * f[i];
+  }
+  if (!(norm > 0)) throw new Error("WebGPU produced an all-zero embedding");
 }
 
 let visualP: Promise<LoadedSession> | null = null;
@@ -189,7 +289,7 @@ export function visualSession(): Promise<LoadedSession> {
   visualP ??= (async () => {
     const cfg = await clipConfig();
     const bytes = await loadParts(cfg.visual, (f) => loadProgress?.(f));
-    // int8 (MatMulInteger) kernels only exist on the CPU/wasm side; fp16-weight models can use WebGPU
+    // dynamic-int8 (MatMulInteger) kernels only exist on the CPU/wasm side; every other build can use WebGPU
     return createSession(bytes, cfg.quant !== "int8");
   })().catch((e) => {
     visualP = null;
@@ -222,6 +322,184 @@ export function preprocess(img: Raster, cfg: Pick<ClipConfig, "image_size" | "me
   const left = pyRound((nw - s) / 2);
   im = crop(im, left, top, left + s, top + s);
   return toCHW(im, cfg.mean, cfg.std, out, offset);
+}
+
+// Pillow's bicubic resize (support 2, a = -0.5, 22-bit fixed point), see raster.ts resizePIL.
+const PBITS = 22;
+const PREC = 1 << PBITS;
+const bicubic = (x: number): number => {
+  if (x < 0) x = -x;
+  if (x < 1) return ((-0.5 + 2) * x - (-0.5 + 3)) * x * x + 1;
+  if (x < 2) return (((x - 5) * x + 8) * x - 4) * -0.5;
+  return 0;
+};
+
+interface Coeffs {
+  ksize: number;
+  kk: Int32Array;
+  bounds: Int32Array;
+}
+const coeffCache = new Map<string, Coeffs>();
+
+/** Pillow's precompute_coeffs + normalize_coeffs_8bpc for output indices [from, to) of an inSize -> outSize resize. */
+function coeffsFor(inSize: number, outSize: number, from: number, to: number): Coeffs {
+  const key = `${inSize}:${outSize}:${from}:${to}`;
+  const hit = coeffCache.get(key);
+  if (hit) return hit;
+  const scale = inSize / outSize;
+  const filterscale = Math.max(1, scale);
+  const support = 2 * filterscale;
+  const ksize = Math.ceil(support) * 2 + 1;
+  const count = to - from;
+  const kk = new Int32Array(count * ksize);
+  const bounds = new Int32Array(count * 2);
+  const k = new Float64Array(ksize);
+  for (let o = 0; o < count; o++) {
+    const center = (from + o + 0.5) * scale;
+    const ss = 1 / filterscale;
+    let xmin = Math.trunc(center - support + 0.5);
+    if (xmin < 0) xmin = 0;
+    let xmax = Math.trunc(center + support + 0.5);
+    if (xmax > inSize) xmax = inSize;
+    xmax -= xmin;
+    let ww = 0;
+    for (let x = 0; x < xmax; x++) {
+      const w = bicubic((x + xmin - center + 0.5) * ss);
+      k[x] = w;
+      ww += w;
+    }
+    for (let x = 0; x < xmax; x++) {
+      const v = ww !== 0 ? k[x] / ww : k[x];
+      kk[o * ksize + x] = v < 0 ? Math.trunc(-0.5 + v * PREC) : Math.trunc(0.5 + v * PREC);
+    }
+    bounds[o * 2] = xmin;
+    bounds[o * 2 + 1] = xmax;
+  }
+  if (coeffCache.size > 64) coeffCache.clear();
+  const c = { ksize, kk, bounds };
+  coeffCache.set(key, c);
+  return c;
+}
+
+const lutCache = new Map<string, Float32Array>();
+/** value/255 normalised per channel, as float32 (same double arithmetic as toCHW), [3 * 256]. */
+function normLut(mean: number[], std: number[]): Float32Array {
+  const key = `${mean.join(",")}|${std.join(",")}`;
+  let l = lutCache.get(key);
+  if (!l) {
+    l = new Float32Array(3 * 256);
+    for (let c = 0; c < 3; c++) for (let v = 0; v < 256; v++) l[c * 256 + v] = (v / 255 - mean[c]) / std[c];
+    lutCache.set(key, l);
+  }
+  return l;
+}
+
+/**
+ * Same result as preprocess() (bit for bit, see the unit test) in about a third of the time: the
+ * bicubic resize is computed only for the rows and columns that survive the centre crop, with
+ * 8-bit RGB intermediates and a lookup table for the normalisation.
+ */
+export function preprocessFast(img: Raster, cfg: Pick<ClipConfig, "image_size" | "mean" | "std">, out?: Float32Array, offset = 0): Float32Array {
+  const s = cfg.image_size;
+  const { w, h } = img;
+  let nw: number;
+  let nh: number;
+  if (w <= h) {
+    nw = s;
+    nh = Math.trunc((s * h) / w);
+  } else {
+    nw = Math.trunc((s * w) / h);
+    nh = s;
+  }
+  const top = pyRound((nh - s) / 2);
+  const left = pyRound((nw - s) / 2);
+  const dst = out ?? new Float32Array(3 * s * s);
+  const lut = normLut(cfg.mean, cfg.std);
+  const plane = s * s;
+  const src = img.data;
+  const needH = nw !== w;
+  const needV = nh !== h;
+
+  // rows of the (horizontally resized) image the vertical pass reads
+  const vc = needV ? coeffsFor(h, nh, top, top + s) : null;
+  const y0 = vc ? vc.bounds[0] : top;
+  const y1 = vc ? vc.bounds[(s - 1) * 2] + vc.bounds[(s - 1) * 2 + 1] : top + s;
+  const rows = y1 - y0;
+  const rowLen = s * 3;
+  const mid = new Uint8Array(rows * rowLen); // RGB, columns [left, left + s)
+
+  if (needH) {
+    const hc = coeffsFor(w, nw, left, left + s);
+    const { ksize, kk, bounds } = hc;
+    const half = PREC >> 1;
+    const top8 = PREC * 256;
+    for (let y = 0; y < rows; y++) {
+      const rowOff = (y + y0) * w * 4;
+      let q = y * rowLen;
+      for (let x = 0; x < s; x++) {
+        const xmin = bounds[x * 2];
+        const xmax = bounds[x * 2 + 1];
+        const kb = x * ksize;
+        let r = half;
+        let g = half;
+        let b = half;
+        let p = rowOff + xmin * 4;
+        for (let i = 0; i < xmax; i++, p += 4) {
+          const c = kk[kb + i];
+          r += src[p] * c;
+          g += src[p + 1] * c;
+          b += src[p + 2] * c;
+        }
+        mid[q++] = r >= top8 ? 255 : r <= 0 ? 0 : r >> PBITS;
+        mid[q++] = g >= top8 ? 255 : g <= 0 ? 0 : g >> PBITS;
+        mid[q++] = b >= top8 ? 255 : b <= 0 ? 0 : b >> PBITS;
+      }
+    }
+  } else {
+    for (let y = 0; y < rows; y++) {
+      let p = ((y + y0) * w + left) * 4;
+      let q = y * rowLen;
+      for (let x = 0; x < s; x++, p += 4) {
+        mid[q++] = src[p];
+        mid[q++] = src[p + 1];
+        mid[q++] = src[p + 2];
+      }
+    }
+  }
+
+  const acc = new Int32Array(rowLen);
+  const half = PREC >> 1;
+  const top8 = PREC * 256;
+  for (let y = 0; y < s; y++) {
+    const o = offset + y * s;
+    if (vc) {
+      const ymin = vc.bounds[y * 2] - y0;
+      const ymax = vc.bounds[y * 2 + 1];
+      const kb = y * vc.ksize;
+      acc.fill(half);
+      for (let i = 0; i < ymax; i++) {
+        const c = vc.kk[kb + i];
+        const base = (ymin + i) * rowLen;
+        for (let j = 0; j < rowLen; j++) acc[j] += mid[base + j] * c;
+      }
+      for (let x = 0, j = 0; x < s; x++, j += 3) {
+        const r = acc[j];
+        const g = acc[j + 1];
+        const b = acc[j + 2];
+        dst[o + x] = lut[r >= top8 ? 255 : r <= 0 ? 0 : r >> PBITS];
+        dst[o + plane + x] = lut[256 + (g >= top8 ? 255 : g <= 0 ? 0 : g >> PBITS)];
+        dst[o + 2 * plane + x] = lut[512 + (b >= top8 ? 255 : b <= 0 ? 0 : b >> PBITS)];
+      }
+    } else {
+      const base = y * rowLen;
+      for (let x = 0, j = base; x < s; x++, j += 3) {
+        dst[o + x] = lut[mid[j]];
+        dst[o + plane + x] = lut[256 + mid[j + 1]];
+        dst[o + 2 * plane + x] = lut[512 + mid[j + 2]];
+      }
+    }
+  }
+  return dst;
 }
 
 /** Softmax over all prompts (logit scale 100), summed over the first nPositive. */
@@ -304,25 +582,55 @@ function textualSession(): Promise<LoadedSession> {
 
 // ----------------------------------------------------------------------------- scoring
 
+/** Images per run: 8 is the best ms/image on WebGPU; WebAssembly is flat in batch size (and uses more memory when bigger). */
 const BATCH = 8;
+
+/**
+ * One batch through the visual model. A GPU failure after the warm-up (lost device, out of
+ * memory on a phone) falls back to WebAssembly once and repeats the batch.
+ */
+async function runBatch(x: Float32Array, n: number, size: number): Promise<Float32Array> {
+  const ort = await getOrt();
+  for (let attempt = 0; ; attempt++) {
+    const ls = await visualSession();
+    const gpu = ls.device === "WebGPU";
+    try {
+      const input = new ort.Tensor("float32", gpu ? x.slice() : x, [n, 3, size, size]); // the worker takes ownership of the buffer
+      const r = await ls.session.run({ [ls.session.inputNames[0]]: input });
+      return r[ls.session.outputNames[0]].data as Float32Array;
+    } catch (e) {
+      if (!gpu || attempt) throw e;
+      console.warn("[clip] WebGPU run failed, switching to WebAssembly", e);
+      gpuBroken = true;
+      visualP = null;
+    }
+  }
+}
 
 /** Normalised image embeddings. */
 export async function imageFeatures(images: Raster[]): Promise<Float32Array[]> {
   if (!images.length) return [];
   const cfg = await clipConfig();
-  const { session } = await visualSession();
-  const ort = await getOrt();
+  await visualSession();
   const s = cfg.image_size;
   const per = 3 * s * s;
   const out: Float32Array[] = [];
+  const prepare = (i: number) =>
+    timed("clip.preprocess", () => {
+      const batch = images.slice(i, i + BATCH);
+      const x = new Float32Array(batch.length * per);
+      batch.forEach((im, j) => preprocessFast(im, cfg, x, j * per));
+      return { x, n: batch.length };
+    });
+  let cur = prepare(0);
   for (let i = 0; i < images.length; i += BATCH) {
-    const batch = images.slice(i, i + BATCH);
-    const x = new Float32Array(batch.length * per);
-    batch.forEach((im, j) => preprocess(im, cfg, x, j * per));
-    const r = await session.run({ [session.inputNames[0]]: new ort.Tensor("float32", x, [batch.length, 3, s, s]) });
-    const f = r[session.outputNames[0]].data as Float32Array;
-    const d = f.length / batch.length;
-    for (let j = 0; j < batch.length; j++) out.push(l2normalize(f.slice(j * d, (j + 1) * d)));
+    // the run is awaited only after the next batch is preprocessed: the GPU / worker computes meanwhile
+    const run = timed("clip.run", () => runBatch(cur.x, cur.n, s));
+    const next = i + BATCH < images.length ? prepare(i + BATCH) : null;
+    const f = await run;
+    const d = f.length / cur.n;
+    for (let j = 0; j < cur.n; j++) out.push(l2normalize(f.slice(j * d, (j + 1) * d)));
+    if (next) cur = next;
   }
   return out;
 }
@@ -341,6 +649,44 @@ export async function positiveProbability(images: Raster[], positive: string[], 
   perfAdd("clip.images", 0, images.length);
   return feats.map((f) => positiveShare(f, text, pos.length, cfg.logit_scale ?? 100));
 }
+
+/** Positive and negative prompts of one zero-shot question. */
+export interface PromptSet {
+  positive: string[];
+  negative: string[];
+}
+
+/** Positive share of already computed embeddings for several prompt sets: `result[name][i]` is image i's score for set `name`. */
+export async function scoreFeatures(feats: Float32Array[], sets: Record<string, PromptSet>): Promise<Record<string, number[]>> {
+  const cfg = await clipConfig();
+  const out: Record<string, number[]> = {};
+  for (const [name, set] of Object.entries(sets)) {
+    const pos = set.positive.map((p) => p.trim()).filter(Boolean);
+    const neg = set.negative.map((p) => p.trim()).filter(Boolean);
+    if (!pos.length) {
+      out[name] = feats.map(() => 0);
+      continue;
+    }
+    const text = await textFeatures([...pos, ...neg]);
+    out[name] = feats.map((f) => positiveShare(f, text, pos.length, cfg.logit_scale ?? 100));
+  }
+  return out;
+}
+
+/**
+ * Embed `images` once and score each against every prompt set (abs / sleeves / face / filter):
+ * `result[name][i]` equals positiveProbability([image i], set.positive, set.negative)[0] (the
+ * image side is computed once instead of once per set). Throws PromptsUnavailable like it.
+ */
+export async function scoreImageSets(images: Raster[], sets: Record<string, PromptSet>): Promise<Record<string, number[]>> {
+  if (!images.length) return Object.fromEntries(Object.keys(sets).map((k) => [k, []]));
+  const feats = await timed("clip.image", () => imageFeatures(images));
+  perfAdd("clip.images", 0, images.length);
+  return scoreFeatures(feats, sets);
+}
+
+/** Download + load the model and compile the GPU shaders now (call while photos decode); resolves to the device name. */
+export const prepareClip = (): Promise<string> => clipDevice();
 
 /** Where CLIP runs once loaded (for messages). */
 export async function clipDevice(): Promise<string> {

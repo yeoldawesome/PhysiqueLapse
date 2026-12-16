@@ -117,6 +117,67 @@ export function cancel(jobId: number): JobRow | undefined {
   return row;
 }
 
+export const isCancelRequested = (jobId: number) => cancelRequests.has(jobId);
+
+export interface AdoptedJob {
+  row: JobRow;
+  progress(done: number, total: number, message: string): void;
+}
+
+/**
+ * Take the queued, plain jobs (no force/ids/chain) of these types out of their queue so the
+ * running job can do their work in the same pass; they show as running meanwhile and are closed
+ * with finishAdopted().
+ */
+export function adoptQueued(types: string[]): AdoptedJob[] {
+  const out: AdoptedJob[] = [];
+  for (const type of types) {
+    const lane = REGISTRY.get(type)?.lane;
+    if (!lane) continue;
+    const id = queues[lane].find((jid) => {
+      const j = db.get("jobs", jid);
+      if (!j || j.type !== type || j.status !== "queued") return false;
+      const p = (j.params ?? {}) as Record<string, unknown>;
+      const ids = p.ids as unknown[] | null | undefined;
+      return !p.force && !(ids && ids.length) && !(p.chain as unknown[] | undefined)?.length;
+    });
+    if (id === undefined) continue;
+    queues[lane].splice(queues[lane].indexOf(id), 1);
+    const row = db.get("jobs", id)!;
+    row.status = "running";
+    row.started_at = now();
+    row.message = "Checking together with the other photo checks";
+    db.put("jobs", row);
+    let lastWrite = 0;
+    out.push({
+      row,
+      progress(done, total, message) {
+        row.done = done;
+        row.total = total;
+        row.message = message.slice(0, 500);
+        const t = performance.now();
+        if (t - lastWrite > 500 || done >= total) {
+          lastWrite = t;
+          db.put("jobs", row);
+        }
+      },
+    });
+  }
+  return out;
+}
+
+export function finishAdopted(a: AdoptedJob, status: "done" | "failed" | "cancelled", result?: JobResult, err?: unknown): void {
+  const row = a.row;
+  row.status = status;
+  row.result = result ?? {};
+  row.error = status === "failed" ? String((err as Error)?.message ?? err) : null;
+  row.finished_at = now();
+  row.message = status === "done" ? String(result?.message ?? "Done") : status === "cancelled" ? "Cancelled" : `Failed: ${row.error}`.slice(0, 500);
+  if (status === "done") row.done = row.total;
+  cancelRequests.delete(row.id);
+  db.put("jobs", row);
+}
+
 export function jobToDict(j: JobRow) {
   return { ...j, title: jobTitle(j.type) };
 }

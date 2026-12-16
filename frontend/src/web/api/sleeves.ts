@@ -1,9 +1,10 @@
 /** Sleeves check (port of api/sleeves.py) + the detect_sleeves job. */
+import { fusedJob } from "../services/checks";
 import { enqueue, jobToDict, registerJob } from "../jobs";
 import { route } from "../router";
-import { jobDetectSleeves, sleevesSummary } from "../services/sleeves";
+import { sleevesSummary } from "../services/sleeves";
 
-registerJob("detect_sleeves", { lane: "cv", title: "Check for sleeves" }, jobDetectSleeves);
+registerJob("detect_sleeves", { lane: "cv", title: "Check for sleeves" }, (ctx, params) => fusedJob("detect_sleeves", ctx, params));
 
 route("POST", "/sleeves/detect", (req) => {
   const b = req.json<{ force?: boolean; ids?: number[] | null }>();
