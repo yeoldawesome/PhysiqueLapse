@@ -36,7 +36,7 @@ export class ZipReader {
   constructor(readonly blob: Blob) {}
 
   /** Every entry (central directory order). Throws when the blob is not a readable zip. */
-  async entries(): Promise<ZipEntry[]> {
+  async entries(maxEntries = Number.POSITIVE_INFINITY, maxDirectoryBytes = Number.POSITIVE_INFINITY): Promise<ZipEntry[]> {
     const size = this.blob.size;
     if (size < 22) throw new Error("not a zip file (too small)");
     const tailLen = Math.min(size, 22 + 65535 + 20);
@@ -62,6 +62,12 @@ export class ZipReader {
       count = u64(rv, 32);
       cdSize = u64(rv, 40);
       cdOffset = u64(rv, 48);
+    }
+    if (Number.isFinite(maxEntries) && (!Number.isSafeInteger(count) || count > maxEntries)) {
+      throw new Error(`zip has more than ${maxEntries} entries`);
+    }
+    if (Number.isFinite(maxDirectoryBytes) && cdSize > maxDirectoryBytes) {
+      throw new Error(`zip central directory exceeds ${maxDirectoryBytes} bytes`);
     }
     if (cdOffset + cdSize > size) throw new Error("not a zip file (central directory out of range; is the download complete?)");
     const cd = await bytesOf(this.blob, cdOffset, cdOffset + cdSize);
@@ -116,17 +122,30 @@ export class ZipReader {
   }
 
   /** The entry's bytes, uncompressed. Large deflated entries are inflated in 4 MB slices. */
-  async read(e: ZipEntry): Promise<Uint8Array> {
+  async read(e: ZipEntry, maxOutputBytes = Number.POSITIVE_INFINITY): Promise<Uint8Array> {
+    if (!Number.isSafeInteger(e.size) || e.size < 0) throw new Error(`${e.name}: invalid uncompressed size`);
+    if (e.size > maxOutputBytes) throw new Error(`${e.name}: uncompressed entry exceeds the ${maxOutputBytes}-byte limit`);
+    if (!Number.isSafeInteger(e.compressedSize) || e.compressedSize < 0) throw new Error(`${e.name}: invalid compressed size`);
     const start = await this.dataStart(e);
-    if (e.method === 0) return bytesOf(this.blob, start, start + e.compressedSize);
+    if (start + e.compressedSize > this.blob.size) throw new Error(`${e.name}: compressed entry extends beyond the archive`);
+    if (e.method === 0) {
+      const out = await bytesOf(this.blob, start, start + e.compressedSize);
+      if (out.length !== e.size) throw new Error(`${e.name}: uncompressed size does not match the ZIP directory`);
+      return out;
+    }
     if (e.method !== 8) throw new Error(`${e.name}: unsupported compression method ${e.method}`);
     if (e.compressedSize <= 16 << 20) {
       const comp = await bytesOf(this.blob, start, start + e.compressedSize);
-      return inflateSync(comp, e.size ? { out: new Uint8Array(e.size) } : undefined);
+      const out = inflateSync(comp, e.size ? { out: new Uint8Array(e.size) } : undefined);
+      if (out.length !== e.size) throw new Error(`${e.name}: uncompressed size does not match the ZIP directory`);
+      return out;
     }
     const chunks: Uint8Array[] = [];
     let total = 0;
     const inf = new Inflate((chunk) => {
+      if (total + chunk.length > e.size || total + chunk.length > maxOutputBytes) {
+        throw new Error(`${e.name}: uncompressed entry exceeds its declared size or configured limit`);
+      }
       chunks.push(chunk);
       total += chunk.length;
     });
@@ -135,6 +154,7 @@ export class ZipReader {
       const end = Math.min(e.compressedSize, o + STEP);
       inf.push(await bytesOf(this.blob, start + o, start + end), end >= e.compressedSize);
     }
+    if (total !== e.size) throw new Error(`${e.name}: uncompressed size does not match the ZIP directory`);
     const out = new Uint8Array(total);
     let q = 0;
     for (const c of chunks) {

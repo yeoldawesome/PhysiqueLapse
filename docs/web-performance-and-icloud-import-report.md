@@ -8,7 +8,7 @@ The browser app has measurable improvements in startup, IndexedDB operations, du
 
 The most important remaining performance work is to profile real devices by pipeline phase. The likely high-cost areas are first-time model downloads, pose/CLIP inference, image decoding, and large archive extraction. They need measurements before changing model quality or mobile concurrency.
 
-For iCloud, the app already supports selecting multiple images through the browser's file picker. A direct Shared Album link is not currently an import source. Apple's documented user flow lets people view shared albums and save shared items to Photos, but the documentation reviewed does not describe a third-party bulk-import API. A reliable first implementation should guide users through Photos/Files selection and support generic photo archives, rather than ask for Apple credentials or scrape undocumented iCloud pages.
+For iCloud, the app supports selecting multiple images and importing generic photo ZIPs from Files. A direct Shared Album link is not an import source. Apple's documented user flow lets people view shared albums and save shared items to Photos, but the documentation reviewed does not describe a third-party bulk-import API. The supported path guides users through Photos/Files selection without collecting Apple credentials or scraping undocumented iCloud pages.
 
 ## Measured performance
 
@@ -26,13 +26,15 @@ These figures come from synthetic data or isolated Chromium runs. Device CPU, Sa
 
 ## Current validation
 
-- `npm run test:web`: 102 passed, 11 skipped.
+- `npm run test:web`: 107 passed, 11 skipped.
 - `npm run build:web`, `npm run build`, and `npm run typecheck`: passed.
-- Browser layout checks at 360, 390, and 430 CSS pixels found no horizontal overflow on Settings or Import.
+- Browser layout checks at 360, 390, and 430 CSS pixels previously found no horizontal overflow on Settings or Import; the current local 390 px check also found no overflow.
 - At 390 px, all controls inside the mobile group cards measured at least 44 px high; desktop retained its table layout.
-- Import actions and tutorial actions measured at least 44 px high in the same browser check.
+- Import actions and tutorial actions measured at least 44 px high in the same browser check. The new ZIP action and iPhone help disclosure also measured 44 px at 390 px.
+- Synthetic ZIP tests cover lazy image listing, unsafe paths, invalid/no-photo archives, entry-count limits, size limits, and extraction.
+- The browser's persistent-storage request was exercised locally; Chromium denied it and the app displayed the fallback guidance. A denial is an expected browser decision, not a feature failure.
 - A live `HEAD` request to the deployed face-detector model returned HTTP 200. Earlier aborted requests occurred while navigating between pages; the missing model was not reproduced.
-- No physical iPhone test or real-photo benchmark was performed. No personal photo data was used in testing.
+- No physical iPhone test or real-photo benchmark was performed. ZIP tests used synthetic data only; no personal photo data was used.
 
 ## Where more speed is likely
 
@@ -49,7 +51,7 @@ The app already lazy-loads routes, batches several IndexedDB operations, caches 
 
 ## iCloud import: what is supported and what is not
 
-The browser app is a static, local-first GitHub Pages application. Its regular photo importer uses a multi-file browser picker and stores/processes files in the browser; it does not have a PhysiqueLapse server that can fetch an iCloud URL on the user's behalf. Snapchat has a ZIP-specific path, but the regular **Add photos** picker is for image files, not arbitrary ZIP archives.
+The browser app is a static, local-first GitHub Pages application. Its photo importer uses a multi-file browser picker or a generic image ZIP, and stores/processes files in the browser; it does not have a PhysiqueLapse server that can fetch an iCloud URL on the user's behalf. Generic ZIP imports list entries first and inflate one image at a time on mobile. Limits are 50,000 entries, a 16 MiB central directory, 64 MiB per photo, and 5 GiB expanded photos per selection.
 
 Apple distinguishes iCloud Photos from Shared Albums:
 
@@ -57,14 +59,15 @@ Apple distinguishes iCloud Photos from Shared Albums:
 - **Shared Albums** can be shared by link or made viewable as a public website in supported versions. Apple's documented flow for saving a shared item is to save the image/video into the user's Photos library. Apple also notes that, on older OS versions, Shared Album downloads may not contain the same information as the original. That can affect original quality or metadata such as EXIF dates, which are important to a progress timeline.
 - **A pasted album URL is not a photo file or archive.** Apple's support documentation describes user-facing sharing and saving flows, not a supported third-party bulk-download API. Automatically reading an iCloud page would depend on undocumented behavior and browser cross-origin access; it is not a reliable or privacy-safe importer to promise.
 
-### Recommended implementation order
+### Current workflow and next steps
 
-1. **Short term:** add clear iCloud instructions beside the existing picker:
-   - For iCloud Photos, use **Choose photos** and select the album items from the device Photos picker where available.
-   - For a Shared Album, save the desired items to Photos first, then select them in PhysiqueLapse.
-   - Prefer original iCloud Photos files over Shared Album copies when preserving EXIF dates and quality matters.
-2. **Next:** add generic, memory-bounded ZIP import for image archives. This is useful if users export/download an album into an archive; it must validate paths, cap entry count and expanded size, skip unsupported files, preserve date metadata, and report errors without clearing existing library data.
-3. **Only after a supported route exists:** consider direct Shared Album link importing. Do not collect Apple ID passwords, reuse private cookies, or scrape undocumented iCloud endpoints. If Apple publishes a supported API, evaluate its authentication, privacy, CORS, and hosting requirements first.
+1. **On iPhone:** use **Choose photos** for a multi-selection, or open the Import help disclosure for the Photos → Files → Compress workflow and choose the resulting archive with **Choose photo ZIP**. For Shared Albums, save selected items to Photos first. Prefer original iCloud Photos files when preserving EXIF dates and quality matters.
+2. **Verify on a physical iPhone:** confirm iCloud-backed items are available in the Photos picker, the Files ZIP workflow is usable, and Safari handles representative archive sizes without memory pressure. No physical-device test has been done yet.
+3. **Do not promise direct Shared Album link importing** unless Apple publishes a supported route. Do not collect Apple ID passwords, reuse private cookies, or scrape undocumented iCloud endpoints; evaluate authentication, privacy, CORS, and hosting requirements before any future API-based approach.
+
+## Browser library persistence
+
+Imported images and settings are stored in IndexedDB for the same site origin and browser profile, so users should not need to reselect them after a refresh. The app already requests persistent browser storage at startup; Settings now offers **Protect browser storage** to retry that request and reports whether it was granted. Browser permission is not guaranteed and only reduces automatic eviction risk; it is not sync or backup. Clearing site data, private browsing, or moving to another browser/device still requires restoring a backup.
 
 ### Sources
 

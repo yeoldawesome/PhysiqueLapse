@@ -129,7 +129,7 @@ async function waitForJob(id: number, onProgress: (j: Job) => void): Promise<Job
 /** Settings → Backup & restore (web app only): the library lives in this browser, so it can be saved to a file and restored. */
 function BackupRestore() {
   const [info, setInfo] = useState<BackupInfo | null>(null);
-  const [busy, setBusy] = useState<null | "backup" | "restore" | "prepare">(null);
+  const [busy, setBusy] = useState<null | "backup" | "restore" | "prepare" | "persist">(null);
   const [status, setStatus] = useState("");
   const [ready, setReady] = useState<{ url: string; name: string; size: number } | null>(null);
   const fileRef = useRef<HTMLInputElement>(null);
@@ -163,6 +163,21 @@ function BackupRestore() {
     } catch (e) {
       toast.error((e as Error).message);
       setStatus("");
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const protectStorage = async () => {
+    setBusy("persist");
+    try {
+      const result = await post<{ persisted: boolean }>("/system/storage/persist");
+      await load();
+      setStatus(result.persisted
+        ? "This browser marked the library for persistent storage. Keep a backup anyway."
+        : "The browser did not grant persistent storage. Add the app to your Home Screen and keep a backup in Files.");
+    } catch (e) {
+      toast.error((e as Error).message);
     } finally {
       setBusy(null);
     }
@@ -206,27 +221,32 @@ function BackupRestore() {
     <section className="card p-4">
       <h2 className="mb-1 font-medium">Backup & restore</h2>
       <p className="mb-3 text-sm text-muted">
-        Your photos and settings are stored only in this browser. Save a backup file now and then, and use it to move the library to another
-        phone or browser. A backup made by the desktop app's export script restores here too.
+        Imported photos and settings stay in this browser, so you should not need to reselect them after importing. They are not synced to other
+        devices. Save a backup to Files or iCloud Drive to protect or move your library.
       </p>
       <div className="flex flex-wrap items-center gap-2">
-        <button className="btn btn-primary" disabled={busy !== null} onClick={() => void backup()}>
+        <button className="btn btn-primary min-h-11 md:min-h-0" disabled={busy !== null} onClick={() => void backup()}>
           {busy === "backup" ? <Spinner size={14} /> : <Download size={14} />} Make a backup
         </button>
         {ready ? (
-          <a className="btn" href={ready.url} download={ready.name}>
+          <a className="btn min-h-11 md:min-h-0" href={ready.url} download={ready.name}>
             <Download size={14} /> Save {ready.name} ({fmtBytes(ready.size)})
           </a>
         ) : (
           info?.backup && (
-            <button className="btn" disabled={busy !== null} onClick={() => void prepareLast()}>
+            <button className="btn min-h-11 md:min-h-0" disabled={busy !== null} onClick={() => void prepareLast()}>
               {busy === "prepare" ? <Spinner size={14} /> : <Download size={14} />} Last backup ({info.backup.created_at.slice(0, 10)}, {fmtBytes(info.backup.size)})
             </button>
           )
         )}
-        <button className="btn" disabled={busy !== null} onClick={() => fileRef.current?.click()}>
+        <button className="btn min-h-11 md:min-h-0" disabled={busy !== null} onClick={() => fileRef.current?.click()}>
           {busy === "restore" ? <Spinner size={14} /> : <Upload size={14} />} Restore from backup…
         </button>
+        {info && !info.persisted && (
+          <button className="btn min-h-11 md:min-h-0" disabled={busy !== null} onClick={() => void protectStorage()}>
+            {busy === "persist" ? <Spinner size={14} /> : null} Protect browser storage
+          </button>
+        )}
         <input
           ref={fileRef}
           type="file"
@@ -253,7 +273,9 @@ function BackupRestore() {
           </>
         )}
         <div className="mt-1 text-xs text-muted">
-          {info?.persisted ? "The browser has agreed to keep this data (persistent storage)." : "The browser may clear this data when space runs low."}
+          {info?.persisted
+            ? "Persistent storage is enabled for this browser, but clearing site data can still delete your library."
+            : "The browser may clear this data when space runs low; request protection and keep a backup."}
         </div>
       </div>
       <p className="mt-3 rounded-md border border-warn/40 bg-warn/5 p-2 text-xs">

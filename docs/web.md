@@ -23,10 +23,12 @@ The build output is `frontend/dist-web/`. The prebuild step copies browser runti
 ## Library storage and backups
 
 - The library is stored in IndexedDB for the exact site origin and browser profile. Another browser, device, or site URL has a separate library; there is no automatic cloud sync.
+- Imported photos and settings persist automatically in that browser. The app requests persistent storage on startup; **Settings → Backup & restore → Protect browser storage** retries the request if the browser did not grant it. This reduces eviction risk but does not protect data if site storage is cleared or the device/browser is changed.
 - Use **Settings → Backup & restore → Make a backup** regularly, and save the generated ZIP somewhere outside the browser. **Restore from backup** replaces the current library. Desktop-app backups made with `backend/scripts/export_web_backup.py` are supported too.
 - Clearing site data, using private browsing, or browser storage eviction can erase the library and cached models. A successful persistent-storage request is not a substitute for a backup.
 - On iPhone and iPad, add the site to the Home Screen and open it from there. Safari may remove data for an infrequently visited site opened only in a browser tab.
 - The service worker caches the app shell and models for offline reopening after they have loaded once. Keep the page open and in the foreground during large imports, analysis, and video exports; browsers can pause work when a tab is backgrounded or the device is locked.
+- On iPhone, **Choose photos** accepts multiple Photos-picker selections. For a large album, select a range by dragging across thumbnails, save the selection to Files, use **More → Compress** in Files, then choose the resulting archive with **Choose photo ZIP**. Shared Album links are not direct import sources; save those items to Photos first. ZIP extraction happens locally and only supported images are imported.
 
 ## Browser support and limitations
 

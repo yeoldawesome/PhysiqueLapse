@@ -832,6 +832,10 @@ export async function storageEstimate(): Promise<{ usage: number; quota: number;
   return { usage, quota, persisted };
 }
 
+route("POST", "/system/storage/persist", async () => ({
+  persisted: (await navigator.storage?.persist?.()) ?? false,
+}));
+
 type ModelInfo = Record<string, { path: string; present: boolean; bytes: number; name?: string }>;
 
 async function clipModelStatus(): Promise<{ present: boolean; bytes: number }> {

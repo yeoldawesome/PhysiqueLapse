@@ -85,6 +85,22 @@ describe("system model asset status", () => {
   });
 });
 
+describe("persistent browser storage", () => {
+  it("requests persistent storage when the user asks", async () => {
+    const persist = vi.fn().mockResolvedValue(true);
+    vi.stubGlobal("navigator", { storage: { persist } });
+    try {
+      await expect(call("POST", "/system/storage/persist")).resolves.toMatchObject({
+        status: 200,
+        data: { persisted: true },
+      });
+      expect(persist).toHaveBeenCalledOnce();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+});
+
 beforeAll(async () => {
   await db.open();
 });

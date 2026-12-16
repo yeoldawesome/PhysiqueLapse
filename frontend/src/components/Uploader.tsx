@@ -1,7 +1,7 @@
 import { useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { FolderOpen, ImagePlus, Upload } from "lucide-react";
-import { filesFromDrop, filesFromInput, isImageName, isVideoName, uploadFiles, type PickedFile, type UploadProgress } from "../lib/upload";
+import { filesFromDrop, filesFromInput, isImageName, isVideoName, uploadFiles, uploadPhotoArchives, type PickedFile, type UploadProgress } from "../lib/upload";
 import { toast } from "../lib/toast";
 import { fmtBytes } from "../lib/format";
 import { IS_WEB } from "../api/client";
@@ -16,6 +16,7 @@ export default function Uploader() {
   const [progress, setProgress] = useState<UploadProgress | null>(null);
   const fileInput = useRef<HTMLInputElement>(null);
   const dirInput = useRef<HTMLInputElement>(null);
+  const zipInput = useRef<HTMLInputElement>(null);
 
   const images = picked.filter((p) => isImageName(p.path));
   const videos = picked.filter((p) => isVideoName(p.path)).length;
@@ -48,7 +49,30 @@ export default function Uploader() {
       qc.invalidateQueries({ queryKey: ["imports"] });
       setTimeout(() => setProgress(null), 1500);
     } catch (e) {
-      toast.error((e as Error).message);
+      const error = (e as Error).message;
+      toast.error(error);
+      setProgress((current) => current ? { ...current, phase: "error", error } : null);
+    }
+  };
+
+  const startPhotoArchives = async (archives: File[]) => {
+    if (!archives.length) return;
+    setProgress({ sent: 0, total: archives.length, bytesSent: 0, bytesTotal: archives.reduce((sum, archive) => sum + archive.size, 0), phase: "scanning" });
+    try {
+      let warning: string | undefined;
+      const r = await uploadPhotoArchives(archives, (p) => {
+        warning = p.error;
+        setProgress(p);
+      });
+      if (warning) toast.error(warning);
+      else toast.success(`${r.photos} photos queued for import (job #${r.job.id})`);
+      qc.invalidateQueries({ queryKey: ["jobs"] });
+      qc.invalidateQueries({ queryKey: ["imports"] });
+      setTimeout(() => setProgress(null), 1500);
+    } catch (e) {
+      const error = (e as Error).message;
+      toast.error(error);
+      setProgress({ sent: 0, total: archives.length, bytesSent: 0, bytesTotal: 0, phase: "error", error });
     }
   };
 
@@ -81,7 +105,7 @@ export default function Uploader() {
           {IS_WEB && IOS ? "Pick photos from your library or Files" : "Drop photos or folders here, or pick from your camera roll"}
         </div>
         {IS_WEB && IOS && <div className="text-xs text-muted">In the Photos picker you can select many photos at once (tap and drag across them).</div>}
-        <div className="flex gap-2">
+        <div className="flex flex-wrap justify-center gap-2">
           <button className={`btn btn-sm min-h-11 md:min-h-0 ${IS_WEB ? "btn-primary" : ""}`} onClick={() => fileInput.current?.click()} disabled={busy}>
             {IS_WEB ? "Choose photos" : "Choose files"}
           </button>
@@ -89,6 +113,25 @@ export default function Uploader() {
             <button className="btn btn-sm min-h-11 md:min-h-0" onClick={() => dirInput.current?.click()} disabled={busy}>
               <FolderOpen size={14} /> Choose folder
             </button>
+          )}
+          {IS_WEB && (
+            <>
+              <button className="btn btn-sm min-h-11" onClick={() => zipInput.current?.click()} disabled={busy}>
+                Choose photo ZIP
+              </button>
+              <input
+                ref={zipInput}
+                type="file"
+                accept=".zip,application/zip,application/x-zip-compressed"
+                multiple
+                className="hidden"
+                onChange={(e) => {
+                  const archives = Array.from(e.target.files ?? []);
+                  e.target.value = "";
+                  void startPhotoArchives(archives);
+                }}
+              />
+            </>
           )}
         </div>
         <input
@@ -115,6 +158,22 @@ export default function Uploader() {
           }}
         />
       </div>
+      {IS_WEB && (
+        <>
+          <p className="mt-2 text-xs text-muted">
+            iCloud Photos: choose multiple photos, or pick a photo ZIP from Files. For Shared Albums, save photos to your library first; album links
+            cannot be imported directly. Imported photos stay in this browser.
+          </p>
+          <details className="mt-1 text-xs text-muted">
+            <summary className="flex min-h-11 cursor-pointer items-center">How to make a ZIP from an iPhone album</summary>
+            <ol className="list-decimal space-y-1 pl-5">
+              <li>In Photos, open the album, tap Select, then drag across thumbnails to select many photos at once.</li>
+              <li>Use Share → Save to Files. In Files, select those photos, tap More → Compress.</li>
+              <li>Choose the resulting ZIP with “Choose photo ZIP” above. Shared Album items must first be saved to Photos.</li>
+            </ol>
+          </details>
+        </>
+      )}
 
       {picked.length > 0 && (
         <div className="mt-3 flex flex-wrap items-center gap-3 text-sm">
@@ -136,6 +195,7 @@ export default function Uploader() {
         <div className="mt-3">
           <div className="mb-1 flex justify-between text-xs text-muted">
             <span>
+              {progress.phase === "scanning" && `Checking ${progress.total} ZIP${progress.total === 1 ? "" : "s"}…`}
               {progress.phase === "staging" && `${IS_WEB ? "Adding" : "Uploading"} ${progress.sent}/${progress.total} files`}
               {progress.phase === "committing" && "Starting import…"}
               {progress.phase === "done" && (progress.error ? <span className="text-warn">{progress.error}</span> : IS_WEB ? "Added. Import running in the background (keep this page open)." : "Uploaded. Import running in the background.")}

@@ -1,5 +1,6 @@
 import { ApiError, IS_WEB, get, post, apiUrl } from "../api/client";
 import type { ImportSession, Job } from "../api/types";
+import type { ZipEntry, ZipReader } from "../web/services/zipread";
 
 export interface PickedFile {
   file: File;
@@ -78,7 +79,7 @@ export interface UploadProgress {
   total: number;
   bytesSent: number;
   bytesTotal: number;
-  phase: "staging" | "committing" | "done" | "error";
+  phase: "scanning" | "staging" | "committing" | "done" | "error";
   error?: string;
 }
 
@@ -93,8 +94,25 @@ interface UploadItem {
 const CONCURRENCY = 2; // files in flight at once
 const MAX_TRIES = 8; // per chunk, with backoff: rides out a dropped gym Wi-Fi connection
 const RESUME_KEY = "pl.upload.session";
+const MAX_ARCHIVE_ENTRIES = 50_000;
+const MAX_ARCHIVE_DIRECTORY_BYTES = 16 * 1024 * 1024;
+const MAX_ARCHIVE_PHOTO_BYTES = 64 * 1024 * 1024;
+const MAX_ARCHIVE_TOTAL_PHOTO_BYTES = 5 * 1024 * 1024 * 1024;
+const SAFE_ARCHIVE_PART = /[^\p{L}\p{N}\p{M}_.\- ()[\]&+,'@]+/gu;
+const MOBILE_PROFILE =
+  typeof navigator !== "undefined" &&
+  (/iPhone|iPad|iPod|Android/i.test(navigator.userAgent) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1));
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+interface UploadSource {
+  total: number;
+  bytesTotal: number;
+  concurrency?: number;
+  pathAt(index: number): string;
+  readFile(index: number): Promise<File>;
+  warnings?: string[];
+}
 
 function remembered(): number | null {
   try {
@@ -192,15 +210,14 @@ async function sendFile(sid: number, p: PickedFile, onBytes: (n: number) => void
   }
 }
 
-/** Upload files in resumable chunks into one upload session, then commit it to an import job. */
-export async function uploadFiles(
-  picked: PickedFile[],
+async function uploadSource(
+  source: UploadSource,
   onProgress: (p: UploadProgress) => void,
   signal?: AbortSignal,
 ): Promise<{ session: ImportSession; job: Job }> {
+  if (source.total === 0) throw new Error("no photos to import");
   const sid = await openSession();
-  const total = picked.length;
-  const bytesTotal = picked.reduce((a, p) => a + p.file.size, 0);
+  const { total, bytesTotal } = source;
   let sent = 0;
   let bytesSent = 0;
   const failed: string[] = [];
@@ -209,8 +226,10 @@ export async function uploadFiles(
   let next = 0;
   const worker = async () => {
     while (next < total) {
-      const p = picked[next++];
+      const index = next++;
+      const path = source.pathAt(index);
       try {
+        const p = { file: await source.readFile(index), path };
         await sendFile(sid, p, (n) => {
           bytesSent += n;
           report("staging");
@@ -218,12 +237,12 @@ export async function uploadFiles(
         sent++;
       } catch (e) {
         if (signal?.aborted) throw e;
-        failed.push(`${p.path}: ${(e as Error).message}`);
+        failed.push(`${path}: ${(e as Error).message}`);
       }
       report("staging");
     }
   };
-  await Promise.all(Array.from({ length: Math.min(CONCURRENCY, total) }, worker));
+  await Promise.all(Array.from({ length: Math.min(source.concurrency ?? CONCURRENCY, total) }, worker));
   if (sent === 0) {
     const msg = failed[0] ?? "nothing uploaded";
     report("error", msg);
@@ -232,6 +251,133 @@ export async function uploadFiles(
   report("committing");
   const r = await post<{ session: ImportSession; job: Job }>(`/imports/upload-session/${sid}/commit`);
   remember(null);
-  report("done", failed.length ? `${failed.length} file(s) failed: ${failed.slice(0, 3).join("; ")}` : undefined);
+  const warnings = [...(source.warnings ?? [])];
+  if (failed.length) warnings.push(`${failed.length} file(s) failed: ${failed.slice(0, 3).join("; ")}`);
+  report("done", warnings.length ? warnings.join(" ") : undefined);
   return r;
+}
+
+/** Upload files in resumable chunks into one upload session, then commit it to an import job. */
+export async function uploadFiles(
+  picked: PickedFile[],
+  onProgress: (p: UploadProgress) => void,
+  signal?: AbortSignal,
+): Promise<{ session: ImportSession; job: Job }> {
+  return uploadSource({
+    total: picked.length,
+    bytesTotal: picked.reduce((a, p) => a + p.file.size, 0),
+    pathAt: (i) => picked[i].path,
+    readFile: async (i) => picked[i].file,
+  }, onProgress, signal);
+}
+
+interface ArchivePhoto {
+  reader: ZipReader;
+  entry: ZipEntry;
+  path: string;
+  lastModified: number;
+}
+
+export interface PhotoArchivePlan {
+  photos: number;
+  bytes: number;
+  skippedUnsafe: number;
+  readFile(index: number): Promise<File>;
+  pathAt(index: number): string;
+}
+
+function archivePhotoPath(archiveName: string, entryName: string): string | null {
+  const normalized = entryName.replace(/\\/g, "/");
+  if (normalized.startsWith("/") || /^[a-z]:/i.test(normalized)) return null;
+  const segments = normalized.split("/");
+  if (segments.includes("..")) return null;
+  const parts = segments.filter((part) => part && part !== ".");
+  if (!parts.length || parts.some((part) => part.startsWith(".") || part.toLowerCase() === "__macosx")) return null;
+  const archiveBase = archiveName.replace(/\\/g, "/").split("/").pop()?.replace(/\.zip$/i, "") || "archive";
+  const safeParts = [archiveBase, ...parts].map((part) => part.replace(SAFE_ARCHIVE_PART, "_"));
+  if (safeParts.some((part) => !part || part.length > 120) || safeParts.join("/").length > 1024) return null;
+  return safeParts.join("/");
+}
+
+/** List supported images without inflating them; each image is decoded from the archive only when requested. */
+export async function inspectPhotoArchives(archives: readonly File[]): Promise<PhotoArchivePlan> {
+  if (!archives.length) throw new Error("choose at least one ZIP file");
+  const { dosTimeMs, ZipReader } = await import("../web/services/zipread");
+  const entries: ArchivePhoto[] = [];
+  let skippedUnsafe = 0;
+  let totalBytes = 0;
+
+  for (const archive of archives) {
+    let zipEntries: ZipEntry[];
+    let reader: ZipReader;
+    try {
+      reader = new ZipReader(archive);
+      zipEntries = await reader.entries(MAX_ARCHIVE_ENTRIES, MAX_ARCHIVE_DIRECTORY_BYTES);
+    } catch (e) {
+      throw new Error(`${archive.name}: ${(e as Error).message}`);
+    }
+
+    for (const entry of zipEntries) {
+      if (entry.isDir || !isImageName(entry.name)) continue;
+      const path = archivePhotoPath(archive.name, entry.name);
+      if (!path) {
+        skippedUnsafe++;
+        continue;
+      }
+      if (!Number.isSafeInteger(entry.size) || entry.size <= 0) throw new Error(`${path}: invalid uncompressed size`);
+      if (!Number.isSafeInteger(entry.compressedSize) || entry.compressedSize <= 0 || entry.compressedSize > MAX_ARCHIVE_PHOTO_BYTES) {
+        throw new Error(`${path}: invalid or oversized compressed entry`);
+      }
+      if (entry.size > MAX_ARCHIVE_PHOTO_BYTES) {
+        throw new Error(`${path}: image exceeds the ${Math.round(MAX_ARCHIVE_PHOTO_BYTES / 1024 / 1024)} MB per-file ZIP limit`);
+      }
+      if (entry.method !== 0 && entry.method !== 8) throw new Error(`${path}: unsupported ZIP compression method ${entry.method}`);
+      if (entry.method === 0 && entry.compressedSize !== entry.size) throw new Error(`${path}: stored ZIP entry has inconsistent sizes`);
+      totalBytes += entry.size;
+      if (totalBytes > MAX_ARCHIVE_TOTAL_PHOTO_BYTES) {
+        throw new Error(`ZIP selection expands beyond the ${Math.round(MAX_ARCHIVE_TOTAL_PHOTO_BYTES / 1024 / 1024 / 1024)} GB photo limit; split it into smaller archives`);
+      }
+      entries.push({ reader, entry, path, lastModified: dosTimeMs(entry) });
+      if (entries.length > MAX_ARCHIVE_ENTRIES) throw new Error(`ZIP selection contains more than ${MAX_ARCHIVE_ENTRIES} photos`);
+    }
+  }
+
+  if (!entries.length) throw new Error("No supported photos were found in the selected ZIP files");
+  return {
+    photos: entries.length,
+    bytes: totalBytes,
+    skippedUnsafe,
+    pathAt: (index) => entries[index].path,
+    readFile: async (index) => {
+      const photo = entries[index];
+      const data = await photo.reader.read(photo.entry, MAX_ARCHIVE_PHOTO_BYTES);
+      return new File([data as BlobPart], photo.path.split("/").pop()!, { lastModified: photo.lastModified });
+    },
+  };
+}
+
+/** Import images from generic photo ZIPs without holding the expanded archive in memory. */
+export async function uploadPhotoArchives(
+  archives: readonly File[],
+  onProgress: (p: UploadProgress) => void,
+  signal?: AbortSignal,
+): Promise<{ session: ImportSession; job: Job; photos: number }> {
+  onProgress({
+    sent: 0,
+    total: archives.length,
+    bytesSent: 0,
+    bytesTotal: archives.reduce((sum, archive) => sum + archive.size, 0),
+    phase: "scanning",
+  });
+  const plan = await inspectPhotoArchives(archives);
+  const warnings = plan.skippedUnsafe ? [`Skipped ${plan.skippedUnsafe} image path(s) that were not safe to import.`] : [];
+  const result = await uploadSource({
+    total: plan.photos,
+    bytesTotal: plan.bytes,
+    concurrency: MOBILE_PROFILE ? 1 : CONCURRENCY,
+    pathAt: plan.pathAt,
+    readFile: plan.readFile,
+    warnings,
+  }, onProgress, signal);
+  return { ...result, photos: plan.photos };
 }
