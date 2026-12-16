@@ -82,11 +82,11 @@ export default function Uploader() {
         </div>
         {IS_WEB && IOS && <div className="text-xs text-muted">In the Photos picker you can select many photos at once (tap and drag across them).</div>}
         <div className="flex gap-2">
-          <button className={`btn btn-sm ${IS_WEB ? "btn-primary" : ""}`} onClick={() => fileInput.current?.click()} disabled={busy}>
+          <button className={`btn btn-sm min-h-11 md:min-h-0 ${IS_WEB ? "btn-primary" : ""}`} onClick={() => fileInput.current?.click()} disabled={busy}>
             {IS_WEB ? "Choose photos" : "Choose files"}
           </button>
           {!(IS_WEB && IOS) && (
-            <button className="btn btn-sm" onClick={() => dirInput.current?.click()} disabled={busy}>
+            <button className="btn btn-sm min-h-11 md:min-h-0" onClick={() => dirInput.current?.click()} disabled={busy}>
               <FolderOpen size={14} /> Choose folder
             </button>
           )}
@@ -123,10 +123,10 @@ export default function Uploader() {
           </span>
           {videos > 0 && <span className="text-muted">{videos} videos skipped</span>}
           {other > 0 && <span className="text-muted">{other} other files skipped</span>}
-          <button className="btn btn-primary ml-auto" disabled={images.length === 0 || busy} onClick={start}>
+          <button className="btn btn-primary ml-auto min-h-11 md:min-h-0" disabled={images.length === 0 || busy} onClick={start}>
             <Upload size={14} /> {IS_WEB ? "Import" : "Upload"} {images.length} images
           </button>
-          <button className="btn btn-ghost" disabled={busy} onClick={() => setPicked([])}>
+          <button className="btn btn-ghost min-h-11 md:min-h-0" disabled={busy} onClick={() => setPicked([])}>
             clear
           </button>
         </div>

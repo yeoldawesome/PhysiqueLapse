@@ -292,7 +292,7 @@ export default function SnapchatImport() {
           >
             <FileArchive size={26} className="text-muted" />
             <div className="text-sm">{IS_WEB ? "Choose your Snapchat .zip files" : "Drop your Snapchat .zip files here"}</div>
-            <button className="btn btn-sm" onClick={() => fileInput.current?.click()}>
+            <button className="btn btn-sm min-h-11 w-full justify-center sm:min-h-0 sm:w-auto" onClick={() => fileInput.current?.click()}>
               <Upload size={13} /> Choose zip files
             </button>
             <input
@@ -329,13 +329,13 @@ export default function SnapchatImport() {
       )}
 
       {repick && repick.length > 0 && (
-        <div className="mt-3 flex flex-wrap items-center gap-2 rounded border border-warn/40 bg-warn/5 px-3 py-2 text-xs">
-          <span className="text-warn">
+        <div className="mt-3 flex flex-col gap-2 rounded border border-warn/40 bg-warn/5 px-3 py-2 text-xs sm:flex-row sm:items-center">
+          <span className="min-w-0 text-warn">
             The page was reloaded, so these zips need to be picked again before {open ? "starting" : "resuming"}:{" "}
             {repick.map((z) => z.name).join(", ")}. Work already done is kept.
           </span>
           {!open && (
-            <button className="btn btn-sm ml-auto" onClick={() => fileInput.current?.click()}>
+            <button className="btn btn-sm min-h-11 w-full justify-center sm:ml-auto sm:min-h-0 sm:w-auto" onClick={() => fileInput.current?.click()}>
               <Upload size={13} /> Pick zips again
             </button>
           )}
@@ -346,9 +346,9 @@ export default function SnapchatImport() {
         <ul className="mt-3 space-y-1.5">
           {uploads.map((u) => (
             <li key={u.name} className="text-xs">
-              <div className="flex justify-between">
-                <span className="truncate">{u.name}</span>
-                <span className={u.state === "error" ? "text-danger" : "text-muted"}>
+              <div className="flex flex-wrap items-start justify-between gap-x-2">
+                <span className="min-w-0 flex-1 truncate">{u.name}</span>
+                <span className={`max-w-full break-words text-right ${u.state === "error" ? "text-danger" : "text-muted"}`}>
                   {u.state === "error" ? u.error : u.state === "waiting" ? "waiting" : `${fmtBytes(u.sent)} / ${fmtBytes(u.size)}`}
                 </span>
               </div>
@@ -367,20 +367,21 @@ export default function SnapchatImport() {
         <div className="mt-3 rounded border border-border">
           <ul className="divide-y divide-border">
             {zips.map((z) => (
-              <li key={z.path} className="flex items-center gap-2 px-3 py-1.5 text-sm">
-                <FileArchive size={14} className="text-muted" />
-                <span className="truncate" title={z.path}>
+              <li key={z.path} className="flex flex-wrap items-center gap-2 px-3 py-2 text-sm sm:py-1.5">
+                <FileArchive size={14} className="shrink-0 text-muted" />
+                <span className="min-w-0 flex-1 truncate" title={z.path}>
                   {z.name}
                 </span>
-                <span className="text-xs text-muted">
+                <span className="w-full pl-6 text-xs text-muted sm:w-auto sm:pl-0">
                   {fmtBytes(z.bytes)} · {z.photos} photos{z.nested_zips ? ` + ${z.nested_zips} nested zips` : ""} · {z.videos} videos
                 </span>
-                {z.has_metadata && <span className="badge bg-ok/15 text-ok">dates file</span>}
-                {!z.uploaded && <span className="badge bg-panel-2 text-muted">read in place</span>}
-                {IS_WEB && !z.present && !z.extracted && <span className="badge bg-warn/15 text-warn">pick again</span>}
+                {z.has_metadata && <span className="badge max-w-full whitespace-normal bg-ok/15 text-ok">dates file</span>}
+                {!z.uploaded && <span className="badge max-w-full whitespace-normal bg-panel-2 text-muted">read in place</span>}
+                {IS_WEB && !z.present && !z.extracted && <span className="badge max-w-full whitespace-normal bg-warn/15 text-warn">pick again</span>}
                 <button
-                  className="btn btn-ghost btn-sm ml-auto"
+                  className="btn btn-ghost btn-sm ml-auto min-h-11 min-w-11 justify-center sm:min-h-0 sm:min-w-0"
                   title="remove"
+                  aria-label={`Remove ${z.name}`}
                   onClick={() =>
                     del(`/snapchat/zip-session/${sid}/zips`, { path: z.path })
                       .then(refresh)
@@ -392,13 +393,13 @@ export default function SnapchatImport() {
               </li>
             ))}
           </ul>
-          <div className="flex items-center gap-2 border-t border-border px-3 py-2">
-            <span className="text-xs text-muted">
+          <div className="flex flex-col items-stretch gap-2 border-t border-border px-3 py-3 sm:flex-row sm:items-center sm:px-3 sm:py-2">
+            <span className="min-w-0 text-xs text-muted">
               {photos} photos{nested ? ` + up to ${nested} inside nested zips` : ""} to check.
               {!zips.some((z) => z.has_metadata) &&
                 " No memories_history.json yet: dates will come from file names (add the zip that contains it if you have it)."}
             </span>
-            <button className="btn btn-primary ml-auto" disabled={busy || uploading} onClick={start}>
+            <button className="btn btn-primary min-h-11 w-full justify-center sm:ml-auto sm:min-h-0 sm:w-auto" disabled={busy || uploading} onClick={start}>
               <Play size={14} /> Upload and process everything
             </button>
           </div>
@@ -414,15 +415,15 @@ export default function SnapchatImport() {
             </div>
           )}
           {(s.status === "failed" || s.status === "cancelled") && (
-            <div className="mt-2 flex items-center gap-2 text-xs">
-              <span className="text-warn">This import stopped before finishing. Resuming skips everything already done.</span>
-              <button className="btn btn-sm btn-primary ml-auto" disabled={busy} onClick={start}>
+            <div className="mt-2 flex flex-col gap-2 text-xs sm:flex-row sm:items-center">
+              <span className="min-w-0 text-warn">This import stopped before finishing. Resuming skips everything already done.</span>
+              <button className="btn btn-sm btn-primary min-h-11 w-full justify-center sm:ml-auto sm:min-h-0 sm:w-auto" disabled={busy} onClick={start}>
                 <Play size={13} /> Resume
               </button>
             </div>
           )}
           {s.status === "done" && (
-            <button className="btn btn-sm mt-2" onClick={() => ensureSession().then(refresh)}>
+            <button className="btn btn-sm mt-2 min-h-11 w-full justify-center sm:min-h-0 sm:w-auto" onClick={() => ensureSession().then(refresh)}>
               Start another Snapchat import
             </button>
           )}

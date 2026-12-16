@@ -67,13 +67,13 @@ export function Field({ label, hint, children, className = "" }: { label: string
   );
 }
 
-export function Toggle({ checked, onChange, label, disabled }: { checked: boolean; onChange: (v: boolean) => void; label?: string; disabled?: boolean }) {
+export function Toggle({ checked, onChange, label, disabled, className = "" }: { checked: boolean; onChange: (v: boolean) => void; label?: string; disabled?: boolean; className?: string }) {
   return (
     <button
       type="button"
       disabled={disabled}
       onClick={() => onChange(!checked)}
-      className={`inline-flex items-center gap-2 text-sm ${disabled ? "opacity-50" : ""}`}
+      className={`inline-flex items-center gap-2 text-sm ${disabled ? "opacity-50" : ""} ${className}`}
     >
       <span className={`relative inline-block h-5 w-9 rounded-full transition-colors ${checked ? "bg-accent-2" : "bg-border"}`}>
         <span className={`absolute top-0.5 h-4 w-4 rounded-full bg-white transition-all ${checked ? "left-[18px]" : "left-0.5"}`} />

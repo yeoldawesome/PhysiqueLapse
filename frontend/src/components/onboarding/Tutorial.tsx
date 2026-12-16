@@ -103,34 +103,38 @@ export default function Tutorial({ open, onClose }: { open: boolean; onClose: ()
           <h2 className="text-xl font-semibold">{s.title}</h2>
           <p className="min-h-[96px] text-sm leading-relaxed text-muted [&_b]:font-medium [&_b]:text-text">{s.body}</p>
         </div>
-        <div className="flex items-center gap-3 border-t border-border px-6 py-4">
-          <div className="flex gap-1.5" aria-label={`step ${i + 1} of ${SLIDES.length}`}>
+        <div className="flex flex-col gap-3 border-t border-border px-6 py-4 sm:flex-row sm:items-center">
+          <div className="flex flex-wrap gap-1.5" aria-label={`step ${i + 1} of ${SLIDES.length}`}>
             {SLIDES.map((_, k) => (
               <button
                 key={k}
-                className={`h-2 rounded-full transition-all ${k === i ? "w-5 bg-accent" : "w-2 bg-panel-2 hover:bg-muted"}`}
+                className={`flex h-11 w-11 shrink-0 items-center justify-center sm:h-2 ${k === i ? "sm:w-5" : "sm:w-2"}`}
                 onClick={() => setI(k)}
                 aria-label={`go to step ${k + 1}`}
-              />
+              >
+                <span className={`h-2 rounded-full transition-all ${k === i ? "w-5 bg-accent" : "w-2 bg-panel-2 hover:bg-muted"}`} />
+              </button>
             ))}
           </div>
-          <button className="btn btn-ghost btn-sm ml-auto" onClick={() => close()}>
-            Skip tutorial
-          </button>
-          {i > 0 && (
-            <button className="btn btn-sm" onClick={() => setI(i - 1)}>
-              <ArrowLeft size={14} /> Back
+          <div className="flex items-center justify-end gap-2 sm:ml-auto">
+            <button className="btn btn-ghost btn-sm min-h-11 sm:min-h-0" onClick={() => close()}>
+              Skip tutorial
             </button>
-          )}
-          {last ? (
-            <button className="btn btn-primary btn-sm" onClick={() => close("/import")}>
-              Import my photos <ArrowRight size={14} />
-            </button>
-          ) : (
-            <button className="btn btn-primary btn-sm" onClick={() => setI(i + 1)} autoFocus>
-              Next <ArrowRight size={14} />
-            </button>
-          )}
+            {i > 0 && (
+              <button className="btn btn-sm min-h-11 sm:min-h-0" onClick={() => setI(i - 1)}>
+                <ArrowLeft size={14} /> Back
+              </button>
+            )}
+            {last ? (
+              <button className="btn btn-primary btn-sm min-h-11 sm:min-h-0" onClick={() => close("/import")}>
+                Import my photos <ArrowRight size={14} />
+              </button>
+            ) : (
+              <button className="btn btn-primary btn-sm min-h-11 sm:min-h-0" onClick={() => setI(i + 1)} autoFocus>
+                Next <ArrowRight size={14} />
+              </button>
+            )}
+          </div>
         </div>
       </div>
     </div>

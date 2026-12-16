@@ -328,7 +328,7 @@ function DeleteAllPhotos({ count }: { count: number }) {
   );
 }
 
-function CategoryRow({ c, categories }: { c: Category; categories: Category[] }) {
+function useCategoryEditor(c: Category, categories: Category[]) {
   const { update, remove } = useCategoryMutations();
   const qc = useQueryClient();
   const [name, setName] = useState(c.name);
@@ -357,6 +357,11 @@ function CategoryRow({ c, categories }: { c: Category; categories: Category[] })
       setMerging(false);
     }
   };
+  return { remove, name, setName, mergeTargets, mergeInto, setMergeInto, merging, u, merge };
+}
+
+function CategoryRow({ c, categories }: { c: Category; categories: Category[] }) {
+  const { remove, name, setName, mergeTargets, mergeInto, setMergeInto, merging, u, merge } = useCategoryEditor(c, categories);
   return (
     <tr className="border-t border-border/60">
       <td className="px-3 py-2">
@@ -444,6 +449,93 @@ function CategoryRow({ c, categories }: { c: Category; categories: Category[] })
   );
 }
 
+function CategoryMobileCard({ c, categories }: { c: Category; categories: Category[] }) {
+  const { remove, name, setName, mergeTargets, mergeInto, setMergeInto, merging, u, merge } = useCategoryEditor(c, categories);
+  return (
+    <div className="rounded-md border border-border/70 p-3">
+      <div className="flex items-start gap-2">
+        <Field label="Name" className="min-w-0 flex-1">
+          <input className="input min-h-11 w-full" value={name} onChange={(e) => setName(e.target.value)} onBlur={() => name !== c.name && u({ name })} />
+        </Field>
+        {c.rule_key !== "other" && (
+          <ConfirmButton className="btn btn-sm btn-danger mt-6 min-h-11 min-w-11 justify-center" confirmText="Delete?" onConfirm={() => remove.mutate(c.id)} title="photos move to Other">
+            <Trash2 size={13} />
+          </ConfirmButton>
+        )}
+      </div>
+      <div className="mt-1 text-[11px] text-muted">{c.photo_count} photos</div>
+      <div className="mt-3 grid grid-cols-2 gap-3">
+        <Field label="Align by">
+          <select className="select min-h-11 w-full" value={c.align_method} onChange={(e) => u({ align_method: e.target.value as Category["align_method"] })}>
+            <option value="joints">joints (arms too)</option>
+            <option value="body">body (torso + head)</option>
+            <option value="head">pin head</option>
+          </select>
+        </Field>
+        <Field label="Anchor">
+          <select className="select min-h-11 w-full" value={c.anchor_mode} onChange={(e) => u({ anchor_mode: e.target.value as Category["anchor_mode"] })}>
+            <option value="auto">auto</option>
+            <option value="face">face</option>
+            <option value="ears">ears</option>
+          </select>
+        </Field>
+        <Field label="Scale by">
+          <select className="select min-h-11 w-full" value={c.scale_basis} onChange={(e) => u({ scale_basis: e.target.value as Category["scale_basis"] })}>
+            <option value="torso">torso</option>
+            <option value="nose_hip">nose–hip</option>
+            <option value="head">head</option>
+          </select>
+        </Field>
+        <Field label="Level by">
+          <select className="select min-h-11 w-full" value={c.rotation_basis} onChange={(e) => u({ rotation_basis: e.target.value as Category["rotation_basis"] })}>
+            <option value="torso">torso</option>
+            <option value="shoulders">shoulders</option>
+            <option value="eyes">eyes</option>
+            <option value="none">none</option>
+          </select>
+        </Field>
+        <Field label="Zoom">
+          <input
+            type="number"
+            step="0.05"
+            min="0.25"
+            max="4"
+            className="input min-h-11 w-full"
+            defaultValue={c.framing_zoom}
+            onBlur={(e) => Number(e.target.value) !== c.framing_zoom && u({ framing_zoom: Number(e.target.value) })}
+          />
+        </Field>
+        <Field label="Normalize facing">
+          <Toggle className="min-h-11 min-w-11" checked={c.normalize_facing} onChange={(v) => u({ normalize_facing: v })} />
+        </Field>
+      </div>
+      <div className="mt-3 flex gap-2 border-t border-border/60 pt-3">
+        <select
+          className="select min-h-11 min-w-0 flex-1"
+          aria-label={`Merge ${c.name} into`}
+          value={mergeInto}
+          onChange={(e) => setMergeInto(e.target.value ? Number(e.target.value) : "")}
+          disabled={mergeTargets.length === 0 || c.rule_key === "other"}
+        >
+          {mergeTargets.map((category) => (
+            <option key={category.id} value={category.id}>
+              {category.name}
+            </option>
+          ))}
+        </select>
+        <ConfirmButton
+          className="btn btn-sm min-h-11"
+          confirmText="Merge?"
+          disabled={merging || mergeTargets.length === 0 || c.rule_key === "other"}
+          onConfirm={() => void merge()}
+        >
+          Merge
+        </ConfirmButton>
+      </div>
+    </div>
+  );
+}
+
 function NumberField({ label, hint, value, onChange, step = 1, min, max }: { label: string; hint?: string; value: number; onChange: (v: number) => void; step?: number; min?: number; max?: number }) {
   return (
     <Field label={label} hint={hint}>
@@ -480,17 +572,17 @@ export default function Settings() {
     <div>
       <PageHeader title="Settings">
         {changed.length > 0 && <span className="text-xs text-warn">{changed.length} unsaved</span>}
-        <button className="btn" disabled={changed.length === 0} onClick={() => setDraft(settings)}>
+        <button className="btn min-h-11 md:min-h-0" disabled={changed.length === 0} onClick={() => setDraft(settings)}>
           Revert
         </button>
-        <button className="btn btn-primary" disabled={changed.length === 0 || save.isPending} onClick={() => save.mutate(patch)}>
+        <button className="btn btn-primary min-h-11 md:min-h-0" disabled={changed.length === 0 || save.isPending} onClick={() => save.mutate(patch)}>
           Save
         </button>
       </PageHeader>
       <div className="flex max-w-6xl flex-col gap-6 p-3 md:p-6">
         <section className="card p-4">
           <h2 className="mb-3 font-medium">Groups and alignment</h2>
-          <div className="overflow-x-auto">
+          <div className="hidden overflow-x-auto md:block">
             <table className="w-full text-sm">
               <thead className="text-left text-xs text-muted">
                 <tr>
@@ -511,6 +603,11 @@ export default function Settings() {
                 ))}
               </tbody>
             </table>
+          </div>
+          <div className="space-y-3 md:hidden">
+            {cats.map((c) => (
+              <CategoryMobileCard key={c.id} c={c} categories={cats} />
+            ))}
           </div>
           <div className="mt-3 flex gap-2">
             <input
