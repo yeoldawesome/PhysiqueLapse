@@ -28,7 +28,7 @@ The build output is `frontend/dist-web/`. The prebuild step copies browser runti
 - Clearing site data, using private browsing, or browser storage eviction can erase the library and cached models. A successful persistent-storage request is not a substitute for a backup.
 - On iPhone and iPad, add the site to the Home Screen and open it from there. Safari may remove data for an infrequently visited site opened only in a browser tab.
 - The service worker caches the app shell and models for offline reopening after they have loaded once. Keep the page open and in the foreground during large imports, analysis, and video exports; browsers can pause work when a tab is backgrounded or the device is locked.
-- On iPhone, **Choose photos** accepts multiple Photos-picker selections. For a large album, select a range by dragging across thumbnails, save the selection to Files, use **More → Compress** in Files, then choose the resulting archive with **Choose photo ZIP**. Shared Album links are not direct import sources; save those items to Photos first. ZIP extraction happens locally and only supported images are imported.
+- On iPhone, **Choose photos** accepts multiple Photos-picker selections. Confirming the selection starts importing automatically; the app shows the selected count and progress. Keep the app open during import. For a large album, select a range by dragging across thumbnails, save the selection to Files, use **More → Compress** in Files, then choose the resulting archive with **Choose photo ZIP**. Shared Album links are not direct import sources; save those items to Photos first. ZIP extraction happens locally and only supported images are imported.
 
 ## Browser support and limitations
 

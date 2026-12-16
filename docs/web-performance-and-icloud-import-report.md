@@ -32,6 +32,7 @@ These figures come from synthetic data or isolated Chromium runs. Device CPU, Sa
 - At 390 px, all controls inside the mobile group cards measured at least 44 px high; desktop retained its table layout.
 - Import actions and tutorial actions measured at least 44 px high in the same browser check. The new ZIP action and iPhone help disclosure also measured 44 px at 390 px.
 - Synthetic ZIP tests cover lazy image listing, unsafe paths, invalid/no-photo archives, entry-count limits, size limits, and extraction.
+- A 390 × 844 Playwright check with an iPhone user-agent emulation confirmed that selecting a synthetic photo starts upload automatically and shows selection/progress feedback. The synthetic file was intentionally invalid; this does not test the native iOS Photos picker or real-photo import.
 - The browser's persistent-storage request was exercised locally; Chromium denied it and the app displayed the fallback guidance. A denial is an expected browser decision, not a feature failure.
 - A live `HEAD` request to the deployed face-detector model returned HTTP 200. Earlier aborted requests occurred while navigating between pages; the missing model was not reproduced.
 - No physical iPhone test or real-photo benchmark was performed. ZIP tests used synthetic data only; no personal photo data was used.
@@ -61,7 +62,7 @@ Apple distinguishes iCloud Photos from Shared Albums:
 
 ### Current workflow and next steps
 
-1. **On iPhone:** use **Choose photos** for a multi-selection, or open the Import help disclosure for the Photos → Files → Compress workflow and choose the resulting archive with **Choose photo ZIP**. For Shared Albums, save selected items to Photos first. Prefer original iCloud Photos files when preserving EXIF dates and quality matters.
+1. **On iPhone:** use **Choose photos** for a multi-selection; confirming the selection starts importing automatically, and the app shows the selected count and progress. Keep the app open. Or use Photos → Files → Compress and choose the resulting archive with **Choose photo ZIP**. For Shared Albums, save selected items to Photos first. Prefer original iCloud Photos files when preserving EXIF dates and quality matters.
 2. **Verify on a physical iPhone:** confirm iCloud-backed items are available in the Photos picker, the Files ZIP workflow is usable, and Safari handles representative archive sizes without memory pressure. No physical-device test has been done yet.
 3. **Do not promise direct Shared Album link importing** unless Apple publishes a supported route. Do not collect Apple ID passwords, reuse private cookies, or scrape undocumented iCloud endpoints; evaluate authentication, privacy, CORS, and hosting requirements before any future API-based approach.
 

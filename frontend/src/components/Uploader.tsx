@@ -9,6 +9,19 @@ import { IS_WEB } from "../api/client";
 /** iPhone / iPad: no folder picking (webkitdirectory) in Safari. */
 const IOS = typeof navigator !== "undefined" && (/iPad|iPhone|iPod/.test(navigator.userAgent) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1));
 
+function mergePicked(current: PickedFile[], files: PickedFile[]): PickedFile[] {
+  const seen = new Set(current.map((p) => `${p.path}:${p.file.size}:${p.file.lastModified}`));
+  const merged = [...current];
+  for (const file of files) {
+    const key = `${file.path}:${file.file.size}:${file.file.lastModified}`;
+    if (!seen.has(key)) {
+      seen.add(key);
+      merged.push(file);
+    }
+  }
+  return merged;
+}
+
 export default function Uploader() {
   const qc = useQueryClient();
   const [drag, setDrag] = useState(false);
@@ -17,6 +30,7 @@ export default function Uploader() {
   const fileInput = useRef<HTMLInputElement>(null);
   const dirInput = useRef<HTMLInputElement>(null);
   const zipInput = useRef<HTMLInputElement>(null);
+  const selectionActions = useRef<HTMLDivElement>(null);
 
   const images = picked.filter((p) => isImageName(p.path));
   const videos = picked.filter((p) => isVideoName(p.path)).length;
@@ -25,25 +39,26 @@ export default function Uploader() {
   const busy = progress != null && progress.phase !== "done" && progress.phase !== "error";
 
   const add = (files: PickedFile[]) => {
-    if (files.length === 0) return;
-    setPicked((prev) => {
-      const seen = new Set(prev.map((p) => `${p.path}:${p.file.size}:${p.file.lastModified}`));
-      const fresh = files.filter((f) => !seen.has(`${f.path}:${f.file.size}:${f.file.lastModified}`));
-      return [...prev, ...fresh];
-    });
+    if (files.length > 0) setPicked((prev) => mergePicked(prev, files));
   };
 
-  const start = async () => {
-    if (images.length === 0) return;
-    setProgress({ sent: 0, total: images.length, bytesSent: 0, bytesTotal: bytes, phase: "staging" });
+  const start = async (selectedImages: PickedFile[] = images) => {
+    if (selectedImages.length === 0) return;
+    setProgress({
+      sent: 0,
+      total: selectedImages.length,
+      bytesSent: 0,
+      bytesTotal: selectedImages.reduce((sum, image) => sum + image.file.size, 0),
+      phase: "staging",
+    });
     try {
       let warning: string | undefined;
-      const r = await uploadFiles(images, (p) => {
+      const r = await uploadFiles(selectedImages, (p) => {
         warning = p.error;
         setProgress(p);
       });
       if (warning) toast.error(warning);
-      else toast.success(`${images.length} files uploaded, importing (job #${r.job.id})`);
+      else toast.success(`${selectedImages.length} files uploaded, importing (job #${r.job.id})`);
       setPicked([]);
       qc.invalidateQueries({ queryKey: ["jobs"] });
       qc.invalidateQueries({ queryKey: ["imports"] });
@@ -104,7 +119,7 @@ export default function Uploader() {
         <div className="text-sm">
           {IS_WEB && IOS ? "Pick photos from your library or Files" : "Drop photos or folders here, or pick from your camera roll"}
         </div>
-        {IS_WEB && IOS && <div className="text-xs text-muted">In the Photos picker you can select many photos at once (tap and drag across them).</div>}
+        {IS_WEB && IOS && <div className="text-xs text-muted">Select many photos at once (tap and drag across thumbnails); confirming the selection starts importing.</div>}
         <div className="flex flex-wrap justify-center gap-2">
           <button className={`btn btn-sm min-h-11 md:min-h-0 ${IS_WEB ? "btn-primary" : ""}`} onClick={() => fileInput.current?.click()} disabled={busy}>
             {IS_WEB ? "Choose photos" : "Choose files"}
@@ -141,8 +156,21 @@ export default function Uploader() {
           accept={IS_WEB ? "image/*" : "image/*,.heic,.heif"}
           className="hidden"
           onChange={(e) => {
-            add(filesFromInput(e.target.files));
+            const files = filesFromInput(e.target.files);
             e.target.value = "";
+            if (files.length === 0) return;
+            const nextPicked = mergePicked(picked, files);
+            setPicked(nextPicked);
+            const imageCount = files.filter((file) => isImageName(file.path)).length;
+            if (imageCount > 0) {
+              if (IS_WEB && IOS) {
+                toast.info(`${imageCount} photo${imageCount === 1 ? "" : "s"} selected. Importing now; keep this page open.`);
+                void start(nextPicked.filter((file) => isImageName(file.path)));
+              } else {
+                toast.info(`${imageCount} photo${imageCount === 1 ? "" : "s"} selected. Tap Import below to start.`);
+              }
+            } else toast.info("No supported photos found in that selection.");
+            window.requestAnimationFrame(() => selectionActions.current?.scrollIntoView({ behavior: "smooth", block: "center" }));
           }}
         />
         <input
@@ -158,39 +186,25 @@ export default function Uploader() {
           }}
         />
       </div>
-      {IS_WEB && (
-        <>
-          <p className="mt-2 text-xs text-muted">
-            iCloud Photos: choose multiple photos, or pick a photo ZIP from Files. For Shared Albums, save photos to your library first; album links
-            cannot be imported directly. Imported photos stay in this browser.
-          </p>
-          <details className="mt-1 text-xs text-muted">
-            <summary className="flex min-h-11 cursor-pointer items-center">How to make a ZIP from an iPhone album</summary>
-            <ol className="list-decimal space-y-1 pl-5">
-              <li>In Photos, open the album, tap Select, then drag across thumbnails to select many photos at once.</li>
-              <li>Use Share → Save to Files. In Files, select those photos, tap More → Compress.</li>
-              <li>Choose the resulting ZIP with “Choose photo ZIP” above. Shared Album items must first be saved to Photos.</li>
-            </ol>
-          </details>
-        </>
-      )}
-
       {picked.length > 0 && (
-        <div className="mt-3 flex flex-wrap items-center gap-3 text-sm">
-          <span>
-            <b>{images.length}</b> images ({fmtBytes(bytes)})
+        <div ref={selectionActions} className="mt-3 flex flex-wrap items-center gap-3 text-sm">
+          <span role="status" aria-live="polite">
+            <b>{images.length}</b> images selected ({fmtBytes(bytes)})
           </span>
           {videos > 0 && <span className="text-muted">{videos} videos skipped</span>}
           {other > 0 && <span className="text-muted">{other} other files skipped</span>}
-          <button className="btn btn-primary ml-auto min-h-11 md:min-h-0" disabled={images.length === 0 || busy} onClick={start}>
-            <Upload size={14} /> {IS_WEB ? "Import" : "Upload"} {images.length} images
-          </button>
-          <button className="btn btn-ghost min-h-11 md:min-h-0" disabled={busy} onClick={() => setPicked([])}>
-            clear
-          </button>
+          {(!(IS_WEB && IOS) || progress?.phase === "error") && (
+            <button className="btn btn-primary ml-auto min-h-11 md:min-h-0" disabled={images.length === 0 || busy} onClick={() => void start()}>
+              <Upload size={14} /> {IS_WEB ? (progress?.phase === "error" ? "Retry import" : "Import") : "Upload"} {images.length} images
+            </button>
+          )}
+          {(!(IS_WEB && IOS) || progress?.phase === "error" || images.length === 0) && (
+            <button className="btn btn-ghost min-h-11 md:min-h-0" disabled={busy} onClick={() => setPicked([])}>
+              clear
+            </button>
+          )}
         </div>
       )}
-
       {progress && (
         <div className="mt-3">
           <div className="mb-1 flex justify-between text-xs text-muted">
@@ -211,6 +225,23 @@ export default function Uploader() {
           </div>
         </div>
       )}
+      {IS_WEB && (
+        <>
+          <p className="mt-2 text-xs text-muted">
+            iCloud Photos: {IOS ? "confirming a photo selection starts importing automatically; keep the app open. " : "choose multiple photos, then tap Import below to start. "}
+            For Shared Albums, save photos to your library first; album links cannot be imported directly. Imported photos stay in this browser.
+          </p>
+          <details className="mt-1 text-xs text-muted">
+            <summary className="flex min-h-11 cursor-pointer items-center">How to make a ZIP from an iPhone album</summary>
+            <ol className="list-decimal space-y-1 pl-5">
+              <li>In Photos, open the album, tap Select, then drag across thumbnails to select many photos at once.</li>
+              <li>Use Share → Save to Files. In Files, select those photos, tap More → Compress.</li>
+              <li>Choose the resulting ZIP with “Choose photo ZIP” above. Shared Album items must first be saved to Photos.</li>
+            </ol>
+          </details>
+        </>
+      )}
+
     </div>
   );
 }
