@@ -259,7 +259,7 @@ export const toJpeg = (c: AnyCanvas, quality = 0.9) => toBlob(c, "image/jpeg", q
 
 export function getImageData(src: Drawable): ImageData {
   const { w, h } = sizeOf(src);
-  if (src instanceof ImageBitmap || src instanceof HTMLImageElement) {
+  if (src instanceof ImageBitmap || (typeof HTMLImageElement !== "undefined" && src instanceof HTMLImageElement)) {
     const c = makeCanvas(w, h);
     const g = ctx2d(c, true);
     g.drawImage(src, 0, 0);

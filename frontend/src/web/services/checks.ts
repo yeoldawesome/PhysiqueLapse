@@ -14,12 +14,25 @@
  * visible (the old job stored it for every photo with face points; the face time-lapse and
  * render_closeups only ever read the visible ones and render a missing one on demand).
  */
-import { db, now, type PhotoRow } from "../db";
+import { blobs, db, now, type PhotoRow } from "../db";
 import { getImageData, resizeLongSide } from "../imaging";
-import { adoptQueued, finishAdopted, isCancelRequested, type AdoptedJob, type JobContext } from "../jobs";
+import {
+  adoptQueued,
+  finishAdopted,
+  isCancelRequested,
+  type AdoptedJob,
+  type JobContext,
+} from "../jobs";
 import { perfAdd, timed } from "../perf";
 import { loadSettings } from "../settings";
-import { ABS_VERSION, POSITIVE, NEGATIVE, renderCloseup as renderAbsCloseup, round4, torsoCrop } from "./abs_view";
+import {
+  ABS_VERSION,
+  POSITIVE,
+  NEGATIVE,
+  renderCloseup as renderAbsCloseup,
+  round4,
+  torsoCrop,
+} from "./abs_view";
 import { saveRasterJpeg } from "./ai_common";
 import { clipConfig, imageFeatures, positiveShare, textFeatures } from "./clip";
 import {
@@ -35,11 +48,23 @@ import {
   facePointsOk,
   faceKey,
 } from "./face_view";
-import { loadForPhoto, loadRaw, pointsDict, type PointsDict } from "./landmarks";
+import {
+  loadForPhoto,
+  loadRaw,
+  pointsDict,
+  type PointsDict,
+} from "./landmarks";
 import { decodePhoto } from "./pose";
-import { ANALYSE_LONG_SIDE, PEOPLE_VERSION, faceCropKey, recompute, type Analysis } from "./people";
+import {
+  ANALYSE_LONG_SIDE,
+  PEOPLE_VERSION,
+  faceCropKey,
+  recompute,
+  type Analysis,
+} from "./people";
 import { analyseOffMain, peopleModelsReady } from "./people_client";
 import { flipH, fromImageData, resizeLongSidePIL, type Raster } from "./raster";
+import { CropPool } from "./checks_crop_pool";
 import {
   ARM_NEGATIVE,
   ARM_POSITIVE,
@@ -50,14 +75,25 @@ import {
 } from "./sleeves";
 
 export type CheckName = "abs" | "sleeves" | "faces" | "people";
-export const CHECK_TYPES: Record<CheckName, string> = { abs: "detect_abs", sleeves: "detect_sleeves", faces: "detect_faces", people: "scan_people" };
-const TYPE_TO_CHECK: Record<string, CheckName> = Object.fromEntries(Object.entries(CHECK_TYPES).map(([k, v]) => [v, k as CheckName]));
+export const CHECK_TYPES: Record<CheckName, string> = {
+  abs: "detect_abs",
+  sleeves: "detect_sleeves",
+  faces: "detect_faces",
+  people: "scan_people",
+};
+const TYPE_TO_CHECK: Record<string, CheckName> = Object.fromEntries(
+  Object.entries(CHECK_TYPES).map(([k, v]) => [v, k as CheckName]),
+);
 
 export interface CheckSpec {
   force: boolean;
   ids: number[] | null;
 }
-export type CheckResult = { message: string; checked: number; found?: number } & Record<string, unknown>;
+export type CheckResult = {
+  message: string;
+  checked: number;
+  found?: number;
+} & Record<string, unknown>;
 
 const CHUNK = 16;
 
@@ -68,16 +104,40 @@ function todoFor(check: CheckName, spec: CheckSpec): number[] {
   const idSet = spec.ids?.length ? new Set(spec.ids) : null;
   let rows: PhotoRow[];
   if (check === "abs")
-    rows = db.where("photos", (p) => p.landmarks_status === "ok" && (idSet ? idSet.has(p.id) : force || p.abs_score === null || p.abs_version !== ABS_VERSION));
+    rows = db.where(
+      "photos",
+      (p) =>
+        p.landmarks_status === "ok" &&
+        (idSet
+          ? idSet.has(p.id)
+          : force || p.abs_score === null || p.abs_version !== ABS_VERSION),
+    );
   else if (check === "sleeves")
     rows = db.where(
       "photos",
-      (p) => p.landmarks_status === "ok" && (idSet ? idSet.has(p.id) : force || p.sleeves_score === null || p.sleeves_version !== SLEEVES_VERSION),
+      (p) =>
+        p.landmarks_status === "ok" &&
+        (idSet
+          ? idSet.has(p.id)
+          : force ||
+            p.sleeves_score === null ||
+            p.sleeves_version !== SLEEVES_VERSION),
     );
   else if (check === "faces")
-    rows = db.where("photos", (p) => p.landmarks_status === "ok" && (idSet ? idSet.has(p.id) : force || p.face_score === null || p.face_version !== FACE_VERSION));
+    rows = db.where(
+      "photos",
+      (p) =>
+        p.landmarks_status === "ok" &&
+        (idSet
+          ? idSet.has(p.id)
+          : force || p.face_score === null || p.face_version !== FACE_VERSION),
+    );
   else {
-    const done = new Set(db.where("person_faces", (r) => r.version === PEOPLE_VERSION).map((r) => r.photo_id));
+    const done = new Set(
+      db
+        .where("person_faces", (r) => r.version === PEOPLE_VERSION)
+        .map((r) => r.photo_id),
+    );
     rows = db.all("photos").filter((p) => force || !done.has(p.id));
   }
   return rows.map((p) => p.id).sort((a, b) => a - b);
@@ -101,7 +161,12 @@ interface Work {
 }
 
 /** Decode once, build every crop every wanted check needs. */
-async function prepare(pid: number, want: Set<CheckName>, todo: Record<CheckName, Set<number>>): Promise<Work | null> {
+async function prepare(
+  pid: number,
+  want: Set<CheckName>,
+  todo: Record<CheckName, Set<number>>,
+  pool: CropPool | null = null,
+): Promise<Work | null> {
   const p = db.get("photos", pid);
   if (!p) return null; // deleted while the job was running
   const data = loadForPhoto(p);
@@ -127,6 +192,57 @@ async function prepare(pid: number, want: Set<CheckName>, todo: Record<CheckName
   const doPeople = want.has("people") && todo.people.has(pid);
   const needFull = doAbs || doSleeves || w.faceWanted;
 
+  // Off the main thread when possible: a worker decodes and builds the same crops
+  // (checks_crop_core, pixel-identical); any failure falls through to the page path below.
+  if (pool?.alive && (needFull || doPeople)) {
+    try {
+      const blob =
+        (await blobs.get(`original/${pid}`)) ??
+        (await blobs.get(`fullres/${pid}`));
+      if (blob) {
+        const r = await pool.build({
+          blob,
+          want: {
+            abs: doAbs,
+            sleeves: doSleeves,
+            face: w.faceWanted,
+            people: doPeople,
+          },
+          pts,
+          flip: !!p.flip_horizontal,
+        });
+        w.crops = r.crops;
+        w.tags = r.tags;
+        w.absZero = doAbs && r.absZero;
+        w.sleevesWanted = r.sleevesWanted;
+        w.faceCloseup = r.faceCloseup;
+        if (doPeople) {
+          if (r.small) {
+            const raw = loadRaw(pid);
+            const nose =
+              raw && raw.detected
+                ? (raw.points.find((q) => q.name === "nose") ?? null)
+                : null;
+            w.people = analyseOffMain(r.small, r.scale, nose);
+          } else
+            w.people = Promise.resolve({
+              n_faces: 0,
+              feature: [],
+              det_score: null,
+              face_px: null,
+              aligned: null,
+            });
+        }
+        return w;
+      }
+    } catch (e) {
+      console.warn(
+        `[checks] crop worker failed for photo ${pid}, building on the page`,
+        e,
+      );
+    }
+  }
+
   let full: Raster | null = null;
   let small: Raster | null = null;
   let scale = 1;
@@ -137,11 +253,14 @@ async function prepare(pid: number, want: Set<CheckName>, todo: Record<CheckName
       try {
         const long = Math.max(bmp.width, bmp.height);
         await timed("checks.pixels", async () => {
-          if (needFull || (doPeople && long <= ANALYSE_LONG_SIDE)) full = fromImageData(getImageData(bmp));
+          if (needFull || (doPeople && long <= ANALYSE_LONG_SIDE))
+            full = fromImageData(getImageData(bmp));
           if (doPeople) {
             if (long <= ANALYSE_LONG_SIDE) small = full;
             else {
-              small = fromImageData(getImageData(resizeLongSide(bmp, ANALYSE_LONG_SIDE)));
+              small = fromImageData(
+                getImageData(resizeLongSide(bmp, ANALYSE_LONG_SIDE)),
+              );
               scale = bmp.width / small.w;
             }
           }
@@ -158,16 +277,28 @@ async function prepare(pid: number, want: Set<CheckName>, todo: Record<CheckName
   if (doPeople) {
     if (readable && small) {
       const raw = loadRaw(pid);
-      const nose = raw && raw.detected ? (raw.points.find((q) => q.name === "nose") ?? null) : null;
+      const nose =
+        raw && raw.detected
+          ? (raw.points.find((q) => q.name === "nose") ?? null)
+          : null;
       w.people = analyseOffMain(small, scale, nose);
-    } else w.people = Promise.resolve({ n_faces: 0, feature: [], det_score: null, face_px: null, aligned: null });
+    } else
+      w.people = Promise.resolve({
+        n_faces: 0,
+        feature: [],
+        det_score: null,
+        face_px: null,
+        aligned: null,
+      });
   }
 
   const fullImg: Raster | null = full;
   if (doAbs) {
     let c: Raster | null = null;
     if (readable && fullImg) {
-      c = timed("checks.abs.crop", () => torsoCrop(p.flip_horizontal ? flipH(fullImg) : fullImg, pts!));
+      c = timed("checks.abs.crop", () =>
+        torsoCrop(p.flip_horizontal ? flipH(fullImg) : fullImg, pts!),
+      );
     }
     if (c) {
       w.crops.push(resizeLongSidePIL(c, 448));
@@ -177,14 +308,18 @@ async function prepare(pid: number, want: Set<CheckName>, todo: Record<CheckName
   if (doSleeves) {
     w.sleevesWanted = true;
     if (readable && fullImg) {
-      const [arm, person] = timed("checks.sleeves.crop", () => cropsFor(fullImg, pts!));
+      const [arm, person] = timed("checks.sleeves.crop", () =>
+        cropsFor(fullImg, pts!),
+      );
       if (arm) (w.crops.push(arm), w.tags.push("armc"));
       if (person) (w.crops.push(person), w.tags.push("person"));
     }
   }
   if (w.faceWanted) {
     if (readable && fullImg) {
-      const closeup = timed("checks.face.crop", () => closeupRaster(p.flip_horizontal ? flipH(fullImg) : fullImg, pts!));
+      const closeup = timed("checks.face.crop", () =>
+        closeupRaster(p.flip_horizontal ? flipH(fullImg) : fullImg, pts!),
+      );
       w.faceCloseup = closeup;
       w.crops.push(box(closeup, CENTER_BOX), box(closeup, MOUTH_BOX));
       w.tags.push("center", "mouth");
@@ -204,7 +339,9 @@ const GROUPS = {
 } as const;
 
 /** One visual pass over every crop of the chunk; the per-group softmax afterwards is cheap. */
-async function clipScores(works: Work[]): Promise<Map<Work, Partial<Record<keyof typeof GROUPS, number>>>> {
+async function clipScores(
+  works: Work[],
+): Promise<Map<Work, Partial<Record<keyof typeof GROUPS, number>>>> {
   const crops: Raster[] = [];
   const owner: [Work, keyof typeof GROUPS][] = [];
   for (const w of works)
@@ -215,11 +352,15 @@ async function clipScores(works: Work[]): Promise<Map<Work, Partial<Record<keyof
   const out = new Map<Work, Partial<Record<keyof typeof GROUPS, number>>>();
   if (!crops.length) return out;
   const cfg = await clipConfig();
-  const text: Partial<Record<keyof typeof GROUPS, [Float32Array[], number]>> = {};
+  const text: Partial<Record<keyof typeof GROUPS, [Float32Array[], number]>> =
+    {};
   for (const [k, [pos, neg]] of Object.entries(GROUPS)) {
     const P = pos.map((s) => s.trim()).filter(Boolean);
     const N = neg.map((s) => s.trim()).filter(Boolean);
-    text[k as keyof typeof GROUPS] = [await textFeatures([...P, ...N]), P.length];
+    text[k as keyof typeof GROUPS] = [
+      await textFeatures([...P, ...N]),
+      P.length,
+    ];
   }
   const feats = await timed("clip.image", () => imageFeatures(crops));
   perfAdd("clip.images", 0, crops.length);
@@ -235,7 +376,11 @@ async function clipScores(works: Work[]): Promise<Map<Work, Partial<Record<keyof
 
 // ----------------------------------------------------------------------------- the pass
 
-export async function runChecks(ctx: JobContext, specs: Partial<Record<CheckName, CheckSpec>>, adopted: Partial<Record<CheckName, AdoptedJob>> = {}) {
+export async function runChecks(
+  ctx: JobContext,
+  specs: Partial<Record<CheckName, CheckSpec>>,
+  adopted: Partial<Record<CheckName, AdoptedJob>> = {},
+) {
   const want = new Set(Object.keys(specs) as CheckName[]);
   const todoList = {} as Record<CheckName, number[]>;
   const todo = {} as Record<CheckName, Set<number>>;
@@ -243,21 +388,49 @@ export async function runChecks(ctx: JobContext, specs: Partial<Record<CheckName
     todoList[c] = want.has(c) ? todoFor(c, specs[c]!) : [];
     todo[c] = new Set(todoList[c]);
   }
-  const all = [...new Set(Object.values(todoList).flat())].sort((a, b) => a - b);
+  const all = [...new Set(Object.values(todoList).flat())].sort(
+    (a, b) => a - b,
+  );
   const total = all.length;
   const found = { abs: 0, sleeves: 0, faces: 0, people: 0 };
-  const counts = { abs: todoList.abs.length, sleeves: todoList.sleeves.length, faces: todoList.faces.length, people: todoList.people.length };
+  const counts = {
+    abs: todoList.abs.length,
+    sleeves: todoList.sleeves.length,
+    faces: todoList.faces.length,
+    people: todoList.people.length,
+  };
   const result = (c: CheckName): CheckResult => {
     const n = counts[c];
-    if (c === "abs") return n ? { message: `Checked ${n} photos: ${found.abs} show visible abs`, checked: n, found: found.abs } : { message: "All photos already checked for abs", checked: 0 };
+    if (c === "abs")
+      return n
+        ? {
+            message: `Checked ${n} photos: ${found.abs} show visible abs`,
+            checked: n,
+            found: found.abs,
+          }
+        : { message: "All photos already checked for abs", checked: 0 };
     if (c === "sleeves")
-      return n ? { message: `Checked ${n} photos: ${found.sleeves} have sleeves covering the arms`, checked: n, found: found.sleeves } : { message: "All photos already checked for sleeves", checked: 0 };
-    if (c === "faces") return n ? { message: `Checked ${n} photos: ${found.faces} show the face`, checked: n, found: found.faces } : { message: "All photos already checked for faces", checked: 0 };
+      return n
+        ? {
+            message: `Checked ${n} photos: ${found.sleeves} have sleeves covering the arms`,
+            checked: n,
+            found: found.sleeves,
+          }
+        : { message: "All photos already checked for sleeves", checked: 0 };
+    if (c === "faces")
+      return n
+        ? {
+            message: `Checked ${n} photos: ${found.faces} show the face`,
+            checked: n,
+            found: found.faces,
+          }
+        : { message: "All photos already checked for faces", checked: 0 };
     return { message: "", checked: n };
   };
   if (!total) {
     const out = {} as Record<CheckName, CheckResult>;
-    for (const c of want) out[c] = c === "people" ? peopleResult(0, 0) : result(c);
+    for (const c of want)
+      out[c] = c === "people" ? peopleResult(0, 0) : result(c);
     return out;
   }
   ctx.progress(0, total, "Loading image model");
@@ -343,9 +516,16 @@ export async function runChecks(ctx: JobContext, specs: Partial<Record<CheckName
           r = await timed("checks.people.wait", () => w.people!);
         } catch (e) {
           console.warn(`face scan failed for ${w.pid}`, e);
-          r = { n_faces: 0, feature: [], det_score: null, face_px: null, aligned: null };
+          r = {
+            n_faces: 0,
+            feature: [],
+            det_score: null,
+            face_px: null,
+            aligned: null,
+          };
         }
-        if (r.aligned) await saveRasterJpeg(faceCropKey(w.pid), r.aligned, 0.95);
+        if (r.aligned)
+          await saveRasterJpeg(faceCropKey(w.pid), r.aligned, 0.95);
         db.put("person_faces", {
           photo_id: w.pid,
           n_faces: r.n_faces,
@@ -364,42 +544,61 @@ export async function runChecks(ctx: JobContext, specs: Partial<Record<CheckName
     }
   };
 
-  const adoptedGone = new Set<CheckName>();
-  for (let i = 0; i < total; i += CHUNK) {
-    await ctx.checkCancelled();
-    for (const [c, a] of Object.entries(adopted) as [CheckName, AdoptedJob][]) {
-      if (!adoptedGone.has(c) && isCancelRequested(a.row.id)) {
-        adoptedGone.add(c);
-        want.delete(c);
-        finishAdopted(a, "cancelled");
-      }
-    }
-    const works: Work[] = [];
-    for (const pid of all.slice(i, i + CHUNK)) {
+  const pool = total >= 4 ? CropPool.create() : null;
+  try {
+    const adoptedGone = new Set<CheckName>();
+    for (let i = 0; i < total; i += CHUNK) {
       await ctx.checkCancelled();
-      const w = await prepare(pid, want, todo);
-      if (w) works.push(w);
+      for (const [c, a] of Object.entries(adopted) as [
+        CheckName,
+        AdoptedJob,
+      ][]) {
+        if (!adoptedGone.has(c) && isCancelRequested(a.row.id)) {
+          adoptedGone.add(c);
+          want.delete(c);
+          finishAdopted(a, "cancelled");
+        }
+      }
+      await ctx.checkCancelled();
+      const works: Work[] = [];
+      if (pool?.alive) {
+        // the pool builds the whole chunk in parallel while CLIP scores the previous one
+        for (const w of await Promise.all(
+          all.slice(i, i + CHUNK).map((pid) => prepare(pid, want, todo, pool)),
+        ))
+          if (w) works.push(w);
+      } else
+        for (const pid of all.slice(i, i + CHUNK)) {
+          await ctx.checkCancelled();
+          const w = await prepare(pid, want, todo);
+          if (w) works.push(w);
+        }
+      if (prevFinish) await prevFinish;
+      prevFinish = finish(works);
+      const done = Math.min(total, i + CHUNK);
+      const msg = `Checked ${done}/${total} · ${found.abs} abs · ${found.sleeves} sleeves · ${found.faces} faces`;
+      ctx.progress(done, total, msg);
+      mirror(done, msg);
     }
     if (prevFinish) await prevFinish;
-    prevFinish = finish(works);
-    const done = Math.min(total, i + CHUNK);
-    const msg = `Checked ${done}/${total} · ${found.abs} abs · ${found.sleeves} sleeves · ${found.faces} faces`;
-    ctx.progress(done, total, msg);
-    mirror(done, msg);
+  } finally {
+    pool?.dispose();
   }
-  if (prevFinish) await prevFinish;
   const out = {} as Record<CheckName, CheckResult>;
   for (const c of want) {
     if (c === "people") continue;
     out[c] = result(c);
   }
-  if (want.has("people")) out.people = peopleResult(counts.people, found.people);
+  if (want.has("people"))
+    out.people = peopleResult(counts.people, found.people);
   return out;
 }
 
 function peopleResult(scanned: number, faces: number): CheckResult {
   const s = recompute();
-  let msg = scanned ? `Scanned ${scanned} photos (${faces} with a usable face)` : "All photos already scanned";
+  let msg = scanned
+    ? `Scanned ${scanned} photos (${faces} with a usable face)`
+    : "All photos already scanned";
   if (s.me_examples) msg += `: ${s.not_me} not you, ${s.unsure} not sure`;
   return { message: msg, checked: scanned, scanned, faces, ...s };
 }
@@ -411,13 +610,22 @@ function peopleResult(scanned: number, faces: number): CheckResult {
  * four back to back: whichever runs first takes the other queued, plain ones (no force/ids/chain)
  * along into this single pass; they then finish with their own message and result.
  */
-export async function fusedJob(type: string, ctx: JobContext, params: Record<string, unknown>) {
+export async function fusedJob(
+  type: string,
+  ctx: JobContext,
+  params: Record<string, unknown>,
+) {
   const mine = TYPE_TO_CHECK[type];
   const specs: Partial<Record<CheckName, CheckSpec>> = {
-    [mine]: { force: !!params.force, ids: (params.ids as number[] | null | undefined) ?? null },
+    [mine]: {
+      force: !!params.force,
+      ids: (params.ids as number[] | null | undefined) ?? null,
+    },
   };
   const adopted: Partial<Record<CheckName, AdoptedJob>> = {};
-  for (const a of adoptQueued(Object.values(CHECK_TYPES).filter((t) => t !== type))) {
+  for (const a of adoptQueued(
+    Object.values(CHECK_TYPES).filter((t) => t !== type),
+  )) {
     const c = TYPE_TO_CHECK[a.row.type];
     if (specs[c]) continue;
     adopted[c] = a;
@@ -427,24 +635,43 @@ export async function fusedJob(type: string, ctx: JobContext, params: Record<str
   try {
     out = await runChecks(ctx, specs, adopted);
   } catch (e) {
-    for (const a of Object.values(adopted)) finishAdopted(a, e instanceof Error && e.message === "cancelled" ? "cancelled" : "failed", undefined, e);
+    for (const a of Object.values(adopted))
+      finishAdopted(
+        a,
+        e instanceof Error && e.message === "cancelled"
+          ? "cancelled"
+          : "failed",
+        undefined,
+        e,
+      );
     throw e;
   }
-  for (const [c, a] of Object.entries(adopted) as [CheckName, AdoptedJob][]) if (out[c]) finishAdopted(a, "done", out[c]);
+  for (const [c, a] of Object.entries(adopted) as [CheckName, AdoptedJob][])
+    if (out[c]) finishAdopted(a, "done", out[c]);
   return out[mine];
 }
 
 // ----------------------------------------------------------------------------- benchmark hook
 
 /** scripts/bench/checks-bench.mjs drives these through window.__plChecks (a prod build has no module access). */
-const stub = (): JobContext => ({ jobId: 0, params: {}, progress() {}, message() {}, cancelled: false, async checkCancelled() {} });
+const stub = (): JobContext => ({
+  jobId: 0,
+  params: {},
+  progress() {},
+  message() {},
+  cancelled: false,
+  async checkCancelled() {},
+});
 (globalThis as unknown as { __plChecks: unknown }).__plChecks = {
   async runLegacy(only?: string[]) {
     const { jobDetectAbs } = await import("./abs_view");
     const { jobDetectSleeves } = await import("./sleeves");
     const { jobDetectFaces } = await import("./face_view");
     const { jobScanPeople } = await import("./people");
-    const jobs: [string, (c: JobContext, p: Record<string, unknown>) => Promise<unknown>][] = [
+    const jobs: [
+      string,
+      (c: JobContext, p: Record<string, unknown>) => Promise<unknown>,
+    ][] = [
       ["abs", jobDetectAbs],
       ["sleeves", jobDetectSleeves],
       ["faces", jobDetectFaces],
@@ -463,7 +690,8 @@ const stub = (): JobContext => ({ jobId: 0, params: {}, progress() {}, message()
   },
   async runFused(only?: string[]) {
     const specs: Partial<Record<CheckName, CheckSpec>> = {};
-    for (const c of ["abs", "sleeves", "faces", "people"] as CheckName[]) if (!only || only.includes(c)) specs[c] = { force: true, ids: null };
+    for (const c of ["abs", "sleeves", "faces", "people"] as CheckName[])
+      if (!only || only.includes(c)) specs[c] = { force: true, ids: null };
     const t = performance.now();
     await runChecks(stub(), specs);
     return { total: performance.now() - t };
@@ -474,11 +702,25 @@ const stub = (): JobContext => ({ jobId: 0, params: {}, progress() {}, message()
     const photos = db.all("photos").map((p) => ({
       id: p.id,
       abs: [p.abs_score, p.abs_visible, p.abs_source, p.abs_version],
-      sleeves: [p.sleeves_score, p.sleeves, p.sleeves_source, p.sleeves_version],
+      sleeves: [
+        p.sleeves_score,
+        p.sleeves,
+        p.sleeves_source,
+        p.sleeves_version,
+      ],
       face: [p.face_score, p.face_visible, p.face_source, p.face_version],
       person: [p.person_status, p.person_score],
     }));
-    const pf = db.all("person_faces").map((r) => ({ id: r.photo_id, n: r.n_faces, f: r.feature, d: r.det_score, px: r.face_px, v: r.version }));
+    const pf = db
+      .all("person_faces")
+      .map((r) => ({
+        id: r.photo_id,
+        n: r.n_faces,
+        f: r.feature,
+        d: r.det_score,
+        px: r.face_px,
+        v: r.version,
+      }));
     const hashes: Record<string, string> = {};
     for (const prefix of ["abs/", "face/", "person_face/"])
       for (const k of await blobs.keys(prefix)) {
@@ -489,6 +731,7 @@ const stub = (): JobContext => ({ jobId: 0, params: {}, progress() {}, message()
   },
   async clear() {
     const { blobs } = await import("../db");
-    for (const prefix of ["abs/", "face/", "person_face/"]) await blobs.deleteMany(await blobs.keys(prefix));
+    for (const prefix of ["abs/", "face/", "person_face/"])
+      await blobs.deleteMany(await blobs.keys(prefix));
   },
 };

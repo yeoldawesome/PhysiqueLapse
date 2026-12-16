@@ -19,7 +19,7 @@ const all = readdirSync(PHOTOS).filter((f) => /\.jpe?g$/i.test(f)).sort();
 const step = all.length / Math.min(N, all.length);
 const picked = Array.from({ length: Math.min(N, all.length) }, (_, i) => all[Math.floor(i * step)]);
 const ctx = await chromium.launchPersistentContext(resolve(a.profile), {
-  headless: !a.headed, viewport: { width: 1280, height: 900 },
+  ...(a.channel ? { channel: a.channel } : {}), headless: !a.headed, viewport: { width: 1280, height: 900 },
   args: ["--enable-gpu", "--ignore-gpu-blocklist", "--enable-unsafe-webgpu", "--use-angle=d3d11"],
 });
 const page = ctx.pages()[0] ?? (await ctx.newPage());
