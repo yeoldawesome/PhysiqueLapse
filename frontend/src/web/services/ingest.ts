@@ -47,6 +47,12 @@ export interface IngestOptions {
   /** Lookup indexes loaded once per import batch. */
   index?: IngestIndex;
   settings?: AppSettings;
+  /** Already known by the caller (e.g. the physique filter hashed and decoded it): skip that work. */
+  sha256?: string;
+  /** The file's bytes, if the caller already read them (used for EXIF). */
+  bytes?: ArrayBuffer;
+  /** The file decoded upright at full size. Borrowed: ingestFile does not close it. */
+  bitmap?: ImageBitmap;
 }
 
 /** Every derived blob of a photo (deleted with it). */
@@ -188,8 +194,8 @@ export async function ingestFile(file: Blob, opts: IngestOptions): Promise<Inges
   let buf: ArrayBuffer;
   let sha: string;
   try {
-    buf = await file.arrayBuffer();
-    sha = hexOf(await timed("sha256", () => crypto.subtle.digest("SHA-256", buf)));
+    buf = opts.bytes ?? (await file.arrayBuffer());
+    sha = opts.sha256 ?? hexOf(await timed("sha256", () => crypto.subtle.digest("SHA-256", buf)));
   } catch (e) {
     return { status: "error", message: `cannot read: ${(e as Error).message}` };
   }
@@ -216,7 +222,7 @@ export async function ingestFile(file: Blob, opts: IngestOptions): Promise<Inges
 
   let bmp: ImageBitmap;
   try {
-    bmp = await decode(file);
+    bmp = opts.bitmap ?? (await decode(file));
   } catch (e) {
     const heic = ["heic", "heif"].includes(ext);
     const why = `${(e as Error)?.name ?? "Error"}: ${(e as Error)?.message ?? e}`;
@@ -314,7 +320,7 @@ export async function ingestFile(file: Blob, opts: IngestOptions): Promise<Inges
       return { status: "error", candidate_id: c.id, message: String(err?.message ?? e) };
     }
   } finally {
-    bmp.close();
+    if (bmp !== opts.bitmap) bmp.close();
   }
 }
 
