@@ -8,6 +8,7 @@ import { post } from "../api/client";
 import type { Job } from "../api/types";
 import { useQueryClient } from "@tanstack/react-query";
 import { toast } from "../lib/toast";
+import AppVersion from "../components/AppVersion";
 import { mergeGroup } from "../api/grouping";
 
 interface GpuTest {
@@ -468,6 +469,7 @@ export default function Settings() {
         )}
 
         <DeleteAllPhotos count={system?.photos ?? 0} />
+        <AppVersion />
       </div>
     </div>
   );
