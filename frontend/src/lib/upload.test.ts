@@ -6,7 +6,7 @@ import { ZipReader } from "../web/services/zipread";
 describe("photo ZIP import", () => {
   const photo = (n: number) => Uint8Array.from([0xff, 0xd8, n, 0xff, 0xd9]);
 
-  it("lists supported photos lazily, preserves archive paths, and skips hidden or unsafe paths", async () => {
+  it("lists supported photos lazily, preserves archive paths, cleans odd paths and skips macOS metadata", async () => {
     const bytes = zipSync({
       "Album/one.jpg": photo(1),
       "Album/two.heic": photo(2),
@@ -17,10 +17,12 @@ describe("photo ZIP import", () => {
     const archive = new File([bytes as BlobPart], "iCloud export.zip");
     const plan = await inspectPhotoArchives([archive]);
 
-    expect(plan.photos).toBe(2);
-    expect(plan.bytes).toBe(10);
-    expect(plan.skippedUnsafe).toBe(2);
+    expect(plan.photos).toBe(3);
+    expect(plan.bytes).toBe(15);
+    expect(plan.skippedUnsafe).toBe(0);
     expect(plan.pathAt(0)).toBe("iCloud export/Album/one.jpg");
+    // "../" is dropped, the photo stays inside the archive's folder
+    expect([0, 1, 2].map((i) => plan.pathAt(i))).toContain("iCloud export/outside.jpg");
     const file = await plan.readFile(0);
     expect(file.name).toBe("one.jpg");
     expect(new Uint8Array(await file.arrayBuffer())).toEqual(photo(1));

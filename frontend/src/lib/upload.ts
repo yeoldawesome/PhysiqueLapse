@@ -286,16 +286,33 @@ export interface PhotoArchivePlan {
   pathAt(index: number): string;
 }
 
-function archivePhotoPath(archiveName: string, entryName: string): string | null {
-  const normalized = entryName.replace(/\\/g, "/");
-  if (normalized.startsWith("/") || /^[a-z]:/i.test(normalized)) return null;
-  const segments = normalized.split("/");
-  if (segments.includes("..")) return null;
-  const parts = segments.filter((part) => part && part !== ".");
-  if (!parts.length || parts.some((part) => part.startsWith(".") || part.toLowerCase() === "__macosx")) return null;
+const MAX_PART = 120;
+
+function clampPart(part: string, keepExt: boolean): string {
+  if (part.length <= MAX_PART) return part;
+  const dot = keepExt ? part.lastIndexOf(".") : -1;
+  const ext = dot > 0 && part.length - dot <= 10 ? part.slice(dot) : "";
+  return part.slice(0, MAX_PART - ext.length) + ext;
+}
+
+/**
+ * Where a ZIP entry is staged: `<archive name>/<entry path>`, cleaned up rather than refused
+ * (leading "/" or a drive letter, "." and ".." segments, odd characters, very long names: phone
+ * and Windows zip tools produce all of these). null only for macOS metadata (__MACOSX/, "._x")
+ * and hidden files, which are not photos.
+ */
+export function archivePhotoPath(archiveName: string, entryName: string): string | null {
+  const normalized = entryName.replace(/\\/g, "/").replace(/^[a-z]:/i, "");
+  const parts = normalized.split("/").filter((part) => part && part !== "." && part !== "..");
+  if (!parts.length) return null;
+  if (parts.some((part) => part.toLowerCase() === "__macosx") || parts[parts.length - 1].startsWith(".")) return null;
   const archiveBase = archiveName.replace(/\\/g, "/").split("/").pop()?.replace(/\.zip$/i, "") || "archive";
-  const safeParts = [archiveBase, ...parts].map((part) => part.replace(SAFE_ARCHIVE_PART, "_"));
-  if (safeParts.some((part) => !part || part.length > 120) || safeParts.join("/").length > 1024) return null;
+  const safeParts = [archiveBase, ...parts].map((part, i, all) => {
+    const cleaned = part.replace(SAFE_ARCHIVE_PART, "_").replace(/^\.+/, "_") || "_";
+    return clampPart(cleaned, i === all.length - 1);
+  });
+  // very deep folders: keep the archive name and the innermost folders
+  while (safeParts.length > 2 && safeParts.join("/").length > 1024) safeParts.splice(1, 1);
   return safeParts.join("/");
 }
 
@@ -304,7 +321,8 @@ export async function inspectPhotoArchives(archives: readonly File[]): Promise<P
   if (!archives.length) throw new Error("choose at least one ZIP file");
   const { dosTimeMs, ZipReader } = await import("../web/services/zipread");
   const entries: ArchivePhoto[] = [];
-  let skippedUnsafe = 0;
+  const skippedUnsafe = 0;
+  const usedPaths = new Set<string>();
   let totalBytes = 0;
 
   for (const archive of archives) {
@@ -319,11 +337,16 @@ export async function inspectPhotoArchives(archives: readonly File[]): Promise<P
 
     for (const entry of zipEntries) {
       if (entry.isDir || !isImageName(entry.name)) continue;
-      const path = archivePhotoPath(archive.name, entry.name);
-      if (!path) {
-        skippedUnsafe++;
-        continue;
+      let path = archivePhotoPath(archive.name, entry.name);
+      if (!path) continue; // macOS metadata / hidden file, not a photo
+      // two entries that clean up to the same path keep both photos
+      if (usedPaths.has(path.toLowerCase())) {
+        const dot = path.lastIndexOf(".");
+        let n = 2;
+        while (usedPaths.has(`${path.slice(0, dot)} (${n})${path.slice(dot)}`.toLowerCase())) n++;
+        path = `${path.slice(0, dot)} (${n})${path.slice(dot)}`;
       }
+      usedPaths.add(path.toLowerCase());
       if (!Number.isSafeInteger(entry.size) || entry.size <= 0) throw new Error(`${path}: invalid uncompressed size`);
       if (!Number.isSafeInteger(entry.compressedSize) || entry.compressedSize <= 0 || entry.compressedSize > MAX_ARCHIVE_PHOTO_BYTES) {
         throw new Error(`${path}: invalid or oversized compressed entry`);
