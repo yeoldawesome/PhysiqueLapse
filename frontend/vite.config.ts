@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { execSync } from "node:child_process";
 import { copyFileSync, existsSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -48,14 +49,29 @@ function webFinish(outDir: string): Plugin {
   };
 }
 
+/** "0.1.1 · a1b2c3d · 2026-12-17": package version, commit, build date (shown at the bottom of Settings). */
+function appVersion(): string {
+  const pkg = JSON.parse(readFileSync(fileURLToPath(new URL("./package.json", import.meta.url)), "utf8")) as { version?: string };
+  let sha = (process.env.GITHUB_SHA ?? "").slice(0, 7);
+  if (!sha) {
+    try {
+      sha = execSync("git rev-parse --short=7 HEAD", { stdio: ["ignore", "pipe", "ignore"] }).toString().trim();
+    } catch {
+      sha = "dev";
+    }
+  }
+  return `${pkg.version ?? "0.0.0"} · ${sha} · ${new Date().toISOString().slice(0, 10)}`;
+}
+
 export default defineConfig(({ mode }) => {
   const web = mode === "web";
+  const version = { __APP_VERSION__: JSON.stringify(appVersion()) };
   // PL_OUT_DIR / PL_PORT: build and preview a second copy side by side (benchmarks); default dist-web
   const webOut = process.env.PL_OUT_DIR || "dist-web";
   return {
     base: web ? process.env.PL_BASE || "/PhysiqueLapse/" : "/",
     plugins: [react(), tailwindcss(), ...(web ? [webFinish(fileURLToPath(new URL(`./${webOut}`, import.meta.url)))] : [])],
-    define: web ? { "import.meta.env.VITE_TARGET": JSON.stringify("web") } : {},
+    define: web ? { "import.meta.env.VITE_TARGET": JSON.stringify("web"), ...version } : version,
     optimizeDeps: { exclude: ["onnxruntime-web"] },
     server: {
       host: "127.0.0.1",
