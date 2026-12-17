@@ -310,8 +310,16 @@ export function refineArm(ruleKey: string | null | undefined, vec: number[] | nu
   return null;
 }
 
-/** After classifying: check any photos not yet checked for abs, sleeves, face and person (only where the web build has those jobs). */
-export function queueAbsCheck(): void {
+/** True when this job's chain still has an alignment to run. */
+function alignFollows(params?: Record<string, unknown>): boolean {
+  return ((params?.chain as { type?: string }[] | undefined) ?? []).some((s) => s?.type === "align_photos");
+}
+
+/** After classifying: check any photos not yet checked for abs, sleeves, face and person (only where
+ *  the web build has those jobs). When an alignment follows in the chain, the checks wait for it
+ *  (align_photos queues them when it finishes). */
+export function queueAbsCheck(params?: Record<string, unknown>): void {
+  if (alignFollows(params)) return;
   for (const t of ["detect_abs", "detect_sleeves", "detect_faces", "scan_people"]) {
     try {
       if (hasJob(t)) enqueue(t, {});
@@ -336,7 +344,7 @@ registerJob("classify_poses", { lane: "cv", title: "Classify poses" }, async (ct
   if (settings.grouping_active) {
     const { assignNew } = await import("./grouping");
     const counts = await assignNew(ids, ctx);
-    queueAbsCheck();
+    queueAbsCheck(params);
     return { message: `Grouped ${counts.grouped} new photos; ${counts.ungrouped} left ungrouped`, ...counts };
   }
   const { catsByKey, keyOf } = catMaps();
@@ -408,7 +416,7 @@ registerJob("classify_poses", { lane: "cv", title: "Classify poses" }, async (ct
     if (i % 25 === 0 || i === total) ctx.progress(i, total);
   }
   const method = model ? "your examples" : "built-in rules";
-  queueAbsCheck();
+  queueAbsCheck(params);
   let msg: string;
   if (!total) msg = "Nothing new to classify (use Settings → Reclassify all to redo every photo)";
   else if (idSet || force) msg = `Classified ${total} photos with ${method}: ${changed} changed, ${review} need review`;

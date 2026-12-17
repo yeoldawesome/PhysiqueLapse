@@ -60,7 +60,8 @@ export const DEFAULTS = {
   clip_negative_prompts: DEFAULT_NEGATIVE_PROMPTS,
   playback_fps: 2.0,
   playback_crossfade: true,
-  skip_near_duplicates: true,
+  // off: similar-looking progress shots are real photos; exact copies are always skipped
+  skip_near_duplicates: false,
   // web: process new photos automatically after an import (landmarks -> group -> align)
   auto_process_uploads: true as boolean | null,
   tutorial_seen: false,

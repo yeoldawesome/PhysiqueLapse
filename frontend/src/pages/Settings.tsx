@@ -696,7 +696,7 @@ export default function Settings() {
               <Toggle checked={draft.filter_uploads ?? true} onChange={(v) => set("filter_uploads", v)} />
             </Field>
           )}
-          <Field label="Skip near-duplicates">
+          <Field label="Skip near-duplicates" hint="off: similar-looking shots are all kept; exact copies are always skipped">
             <Toggle checked={draft.skip_near_duplicates} onChange={(v) => set("skip_near_duplicates", v)} />
           </Field>
           <NumberField label="Near-duplicate distance" hint="perceptual-hash bits (0–64)" value={draft.phash_threshold} onChange={(v) => set("phash_threshold", v)} min={0} max={32} />

@@ -25,7 +25,7 @@ const FACE_POINTS = ["nose", "left_eye", "right_eye"];
 export const UNGROUPED = "Ungrouped";
 export const DEFAULT_THRESHOLD = 0.15;
 export const DEFAULT_MIN_SIZE = 20;
-export const DEFAULT_FRAMING_ZOOM = 0.25;
+export const DEFAULT_FRAMING_ZOOM = 1.0;
 
 
 function faceTerms(pts: PointsDict, torso: number): [boolean, number] {
@@ -544,7 +544,7 @@ registerJob("group_poses", { lane: "cv", title: "Group photos by pose" }, async 
   ctx.message("Comparing every photo with every other");
   const result = await apply(threshold, minSize, ctx);
   const { queueAbsCheck } = await import("./classify");
-  queueAbsCheck();
+  queueAbsCheck(params);
   return { ...result };
 });
 

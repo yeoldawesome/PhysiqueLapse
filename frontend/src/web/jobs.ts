@@ -208,9 +208,19 @@ if (typeof document !== "undefined") {
 
 const yieldToUi = () => new Promise<void>((r) => setTimeout(r, 0));
 
+/** The abs / sleeves / face / people checks wait behind any other queued job of their lane
+ *  (landmarks, grouping, alignment come first: the aligned photos are what matters most). */
+const LAST_TYPES = new Set(["detect_abs", "detect_sleeves", "detect_faces", "scan_people"]);
+
+function nextId(lane: string): number | undefined {
+  const q = queues[lane];
+  const i = q.findIndex((id) => !LAST_TYPES.has(db.get("jobs", id)?.type ?? ""));
+  return i > 0 ? q.splice(i, 1)[0] : q.shift();
+}
+
 async function pump(lane: string): Promise<void> {
   if (running[lane] !== null) return;
-  const id = queues[lane].shift();
+  const id = nextId(lane);
   if (id === undefined) {
     if (Object.values(running).every((r) => r === null)) void keepAwake(false);
     return;

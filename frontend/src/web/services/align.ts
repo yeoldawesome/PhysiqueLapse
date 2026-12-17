@@ -611,6 +611,9 @@ registerJob("align_photos", { lane: "cv", title: "Align photos" }, async (ctx, p
   let msg = `Aligned ${doneTotal} photos`;
   if (skippedCats.length) msg += `; skipped: ${skippedCats.join("; ")}`;
   if (errors.length) msg += `; ${errors.length} failed`;
+  // abs, sleeves, face and people checks run after the photos are aligned
+  const { queueAbsCheck } = await import("./classify");
+  queueAbsCheck(params);
   return { message: msg, aligned: doneTotal, skipped_categories: skippedCats, errors: errors.slice(0, 20) };
 });
 

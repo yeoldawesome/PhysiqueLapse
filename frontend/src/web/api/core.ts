@@ -9,7 +9,7 @@ import { decode, makeCanvas, ctx2d, toJpeg, MIME } from "../imaging";
 import { cancel, enqueue, hasJob, jobToDict } from "../jobs";
 import { apiPath, BASE, BlobReply, HttpError, route, type Req } from "../router";
 import { alignmentOut, byTakenAt, categoryOut, photoOut } from "../schemas";
-import { DEFAULTS, DEFAULT_NEGATIVE_PROMPTS, DEFAULT_POSITIVE_PROMPTS, loadSettings, saveSettings } from "../settings";
+import { DEFAULTS, DEFAULT_NEGATIVE_PROMPTS, DEFAULT_POSITIVE_PROMPTS, kvGet, kvSet, loadSettings, saveSettings } from "../settings";
 import { applyFlip } from "../services/landmarks";
 import { addDaysNaive, dateFromExif, dateFromFilename, dateFromMtime, parseIsoInput, readExif, resolveDate, type DateResult } from "../services/dates";
 import { deletePhoto, queueCloseups } from "../services/ingest";
@@ -114,6 +114,20 @@ export function seedLibrary(): void {
       if (oldKey !== "selfie_side") c.reference_photo_id = null;
       db.put("categories", c);
     }
+  }
+  // once: automatic groups were made at 25% framing; they start at 100% now (realign to refresh)
+  if (!kvGet("framing_100_migrated", false)) {
+    const moved = new Set<number>();
+    for (const c of db.where("categories", (x) => x.rule_key === null && x.framing_zoom === 0.25)) {
+      c.framing_zoom = 1.0;
+      db.put("categories", c);
+      moved.add(c.id);
+    }
+    for (const a of db.where("alignments", (x) => x.pose_category_id !== null && moved.has(x.pose_category_id))) {
+      a.stale = true;
+      db.put("alignments", a);
+    }
+    kvSet("framing_100_migrated", true);
   }
   const offeredRow = db.get("settings", "builtin_categories_offered");
   const existing = db.all("categories");
