@@ -78,6 +78,72 @@ def read_exif(img: Image.Image) -> dict[str, str | int]:
     return out
 
 
+_CAMERA_TAGS = {0x010F: "make", 0x0110: "model", 0x0131: "software"}
+_CAMERA_IFD_TAGS = {
+    0xA434: "lens",
+    0x920A: "focal_length",
+    0xA405: "focal_length_35mm",
+    0x829D: "f_number",
+    0x829A: "exposure_s",
+    0x8827: "iso",
+    0x9209: "flash",
+    0x9010: "utc_offset",
+}
+EXIF_GPS_IFD = 0x8825
+
+
+def _exif_value(v: object) -> str | float | int | None:
+    if isinstance(v, bytes):
+        v = v.decode("utf-8", "ignore")
+    if isinstance(v, str):
+        v = v.strip("\x00 ").strip()
+        return v or None
+    if isinstance(v, tuple) and len(v) == 2 and all(isinstance(x, int) for x in v):
+        v = v[0] / v[1] if v[1] else None  # (numerator, denominator)
+    elif isinstance(v, tuple) and v:
+        v = v[0]
+    if isinstance(v, bool):
+        return int(v)
+    if isinstance(v, int):
+        return v
+    try:
+        f = float(v)  # IFDRational
+    except (TypeError, ValueError, ZeroDivisionError):
+        return None
+    return f if f == f else None  # drop NaN (0/0 rationals)
+
+
+def camera_info(path: Path | str) -> dict[str, str | float | int | bool]:
+    """Camera, lens and exposure from EXIF, for the photo details panel. Empty when unreadable."""
+    out: dict[str, str | float | int | bool] = {}
+    try:
+        with Image.open(path) as img:
+            exif = img.getexif()
+            if not exif:
+                return out
+            for tag, name in _CAMERA_TAGS.items():
+                v = _exif_value(exif.get(tag))
+                if v is not None:
+                    out[name] = v
+            try:
+                ifd = exif.get_ifd(EXIF_IFD)
+            except Exception:
+                ifd = {}
+            for tag, name in _CAMERA_IFD_TAGS.items():
+                v = _exif_value(ifd.get(tag)) if ifd else None
+                if v is not None:
+                    out[name] = v
+            try:
+                out["has_gps"] = bool(exif.get_ifd(EXIF_GPS_IFD))
+            except Exception:
+                pass
+    except Exception:
+        return {}
+    if "flash" in out:
+        out["flash"] = bool(int(out["flash"]) & 1)
+    return out
+
+
 def open_image(path: Path | str) -> tuple[Image.Image, dict[str, str | int]]:
     """Open an image, apply EXIF orientation, return (RGB image, exif dict).
 

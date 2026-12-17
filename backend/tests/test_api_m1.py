@@ -195,3 +195,40 @@ def test_jobs_cancel_and_restart_recovery(client, tmp_path):
     assert client.post(f"/api/jobs/{jid}/cancel").status_code == 200  # cancelling a finished job is a no-op
     assert client.get("/api/jobs", params={"active": True}).json() == []
     assert len(client.get("/api/jobs").json()) >= 1
+
+
+def test_photo_detail_info(client):
+    import io
+
+    from PIL import Image
+
+    exif = Image.Exif()
+    exif[0x010F] = "Apple"
+    exif[0x0110] = "iPhone 15 Pro"
+    ifd = exif.get_ifd(0x8769)
+    ifd[0x8827] = 125
+    ifd[0x829A] = (1, 60)
+    buf = io.BytesIO()
+    make_image(seed=41).save(buf, format="JPEG", exif=exif.tobytes())
+    sess = client.post("/api/imports/upload-session").json()
+    files = [
+        ("files", ("IMG_20240101_080000.jpg", buf.getvalue(), "image/jpeg")),
+        ("files", ("IMG_20240111_080000.jpg", image_bytes(make_image(seed=42)), "image/jpeg")),
+    ]
+    client.post(f"/api/imports/upload-session/{sess['id']}/files", files=files)
+    job = wait_job(client, client.post(f"/api/imports/upload-session/{sess['id']}/commit").json()["job"]["id"])
+    assert job["status"] == "done", job
+    by_name = {p["original_filename"]: p for p in client.get("/api/photos").json()["items"]}
+    first, second = by_name["IMG_20240101_080000.jpg"], by_name["IMG_20240111_080000.jpg"]
+    info = client.get(f"/api/photos/{first['id']}").json()["info"]
+    assert info["file_size"] > 0 and info["megapixels"] == 0.1
+    assert info["camera"]["make"] == "Apple" and info["camera"]["model"] == "iPhone 15 Pro"
+    assert info["camera"]["iso"] == 125 and abs(info["camera"]["exposure_s"] - 1 / 60) < 1e-6
+    assert info["day_number"] == 1
+    assert client.get(f"/api/photos/{second['id']}").json()["info"]["day_number"] == 11
+    # same pose: position and gaps
+    cat = client.get("/api/poses").json()[0]["id"]
+    for p in (first, second):
+        assert client.patch(f"/api/photos/{p['id']}", json={"pose_category_id": cat}).status_code == 200
+    i2 = client.get(f"/api/photos/{second['id']}").json()["info"]
+    assert (i2["pose_index"], i2["pose_total"], i2["prev_gap_days"], i2["next_gap_days"]) == (2, 2, 10.0, None)

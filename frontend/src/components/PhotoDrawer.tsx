@@ -5,7 +5,8 @@ import { MeasureOverlayModal } from "./PhotoMeasurements";
 import { useCategories, useCategoryMutations, useDeletePhoto, usePatchPhoto, usePhoto } from "../api/queries";
 import { post } from "../api/client";
 import { toast } from "../lib/toast";
-import { fmtDateTime, POSE_SOURCE_LABEL } from "../lib/format";
+import { fmtBytes, fmtDateTime, POSE_SOURCE_LABEL } from "../lib/format";
+import type { Photo, PhotoCamera } from "../api/types";
 import DateEditor from "./DateEditor";
 import LandmarkOverlay from "./LandmarkOverlay";
 import { ConfirmButton, Toggle } from "./ui";
@@ -16,6 +17,80 @@ function Row({ k, v }: { k: string; v: React.ReactNode }) {
       <span className="text-muted">{k}</span>
       <span className="truncate text-right">{v}</span>
     </div>
+  );
+}
+
+function fmtGap(d: number | null): string {
+  if (d == null) return "–";
+  if (d < 1) return "same day";
+  return `${Math.round(d)} day${Math.round(d) === 1 ? "" : "s"}`;
+}
+
+function fmtExposure(s: number): string {
+  return s >= 1 ? `${+s.toFixed(1)} s` : `1/${Math.round(1 / s)} s`;
+}
+
+function cameraName(c: PhotoCamera): string | null {
+  const make = c.make ?? "";
+  const model = c.model ?? "";
+  if (!make && !model) return null;
+  // "Apple iPhone 15 Pro", but not "Canon Canon EOS R6"
+  return model.toLowerCase().startsWith(make.toLowerCase()) ? model : `${make} ${model}`.trim();
+}
+
+function exposureLine(c: PhotoCamera): string | null {
+  const parts: string[] = [];
+  if (c.exposure_s) parts.push(fmtExposure(c.exposure_s));
+  if (c.f_number) parts.push(`f/${+c.f_number.toFixed(1)}`);
+  if (c.iso) parts.push(`ISO ${c.iso}`);
+  if (c.focal_length_35mm) parts.push(`${c.focal_length_35mm} mm eq.`);
+  else if (c.focal_length) parts.push(`${+c.focal_length.toFixed(1)} mm`);
+  return parts.length ? parts.join(" · ") : null;
+}
+
+function InfoCards({ p, poseName }: { p: Photo; poseName?: string }) {
+  const info = p.info;
+  if (!info) return null;
+  const cam = info.camera ?? {};
+  const name = cameraName(cam);
+  const exp = exposureLine(cam);
+  return (
+    <>
+      {p.taken_at && (
+        <div className="card flex flex-col gap-1 p-2.5">
+          <div className="label mb-1">Timeline</div>
+          {info.day_number != null && <Row k="Day" v={`day ${info.day_number} of your progress`} />}
+          {info.pose_total != null && (
+            <Row
+              k={poseName ?? "Pose"}
+              v={info.pose_index != null ? `photo ${info.pose_index} of ${info.pose_total}` : `${info.pose_total} photos (this one excluded)`}
+            />
+          )}
+          {info.pose_total != null && (
+            <>
+              <Row k="Since previous" v={fmtGap(info.prev_gap_days)} />
+              <Row k="Until next" v={fmtGap(info.next_gap_days)} />
+            </>
+          )}
+        </div>
+      )}
+      <div className="card flex flex-col gap-1 p-2.5">
+        <div className="label mb-1">Camera</div>
+        {name || exp || cam.lens ? (
+          <>
+            {name && <Row k="Device" v={name} />}
+            {cam.lens && <Row k="Lens" v={<span title={cam.lens}>{cam.lens}</span>} />}
+            {exp && <Row k="Exposure" v={exp} />}
+            {cam.flash != null && <Row k="Flash" v={cam.flash ? "fired" : "off"} />}
+            {cam.software && <Row k="Software" v={cam.software} />}
+            {cam.utc_offset && <Row k="Time zone" v={`UTC${cam.utc_offset}`} />}
+          </>
+        ) : (
+          <span className="text-xs text-muted">no camera data in this file{p.source === "snapchat" ? " (Snapchat strips it)" : ""}</span>
+        )}
+        {cam.has_gps && <span className="text-[11px] text-warn">contains GPS location (the original file keeps it)</span>}
+      </div>
+    </>
   );
 }
 
@@ -225,9 +300,14 @@ export default function PhotoDrawer({ photoId, onClose, onAccepted }: { photoId:
           />
         </div>
 
+        <InfoCards p={p} poseName={cat?.name} />
+
         <div className="card flex flex-col gap-1 p-2.5">
           <div className="label mb-1">Details</div>
-          <Row k="Size" v={`${p.width} × ${p.height} ${p.ext.toUpperCase()}`} />
+          <Row
+            k="Size"
+            v={`${p.width} × ${p.height}${p.info?.megapixels ? ` (${p.info.megapixels} MP)` : ""} ${p.ext.toUpperCase()}${p.info?.file_size ? ` · ${fmtBytes(p.info.file_size)}` : ""}`}
+          />
           <Row k="Source" v={p.source} />
           <Row k="Added" v={fmtDateTime(p.created_at)} />
           <Row

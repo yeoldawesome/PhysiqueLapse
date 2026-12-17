@@ -68,6 +68,33 @@ export interface Photo {
   is_reference?: boolean;
   has_label?: boolean;
   original_path?: string;
+  info?: PhotoInfo;
+}
+
+export interface PhotoCamera {
+  make?: string;
+  model?: string;
+  software?: string;
+  lens?: string;
+  focal_length?: number;
+  focal_length_35mm?: number;
+  f_number?: number;
+  exposure_s?: number;
+  iso?: number;
+  flash?: boolean;
+  utc_offset?: string;
+  has_gps?: boolean;
+}
+
+export interface PhotoInfo {
+  file_size: number | null;
+  megapixels: number | null;
+  camera: PhotoCamera;
+  day_number: number | null;
+  pose_index: number | null;
+  pose_total: number | null;
+  prev_gap_days: number | null;
+  next_gap_days: number | null;
 }
 
 export interface Page<T> {

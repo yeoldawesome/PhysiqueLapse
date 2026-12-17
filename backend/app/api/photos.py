@@ -165,8 +165,41 @@ def get_photo(photo_id: int, s: Session = Depends(get_session)) -> dict[str, Any
     out["pose_category_name"] = cat.name if cat else None
     out["is_reference"] = bool(cat and cat.reference_photo_id == p.id)
     out["has_label"] = s.exec(select(PoseLabel.id).where(PoseLabel.photo_id == p.id)).first() is not None
-    out["original_path"] = str(config.abs_path(p.original_path))
+    path = config.abs_path(p.original_path)
+    out["original_path"] = str(path)
+    out["info"] = _photo_info(s, p, path)
     return out
+
+
+def _photo_info(s: Session, p: Photo, path: Path) -> dict[str, Any]:
+    """Extra facts for the details panel: file, camera and where the photo sits in the timeline."""
+    info: dict[str, Any] = {"file_size": path.stat().st_size if path.exists() else None}
+    info["megapixels"] = round(p.width * p.height / 1e6, 1) if p.width and p.height else None
+    info["camera"] = images.camera_info(path) if path.exists() else {}
+    info["day_number"] = info["pose_index"] = info["pose_total"] = None
+    info["prev_gap_days"] = info["next_gap_days"] = None
+    if p.taken_at is None:
+        return info
+    first = s.exec(select(func.min(Photo.taken_at)).where(Photo.taken_at.is_not(None), Photo.excluded == False)).first()  # noqa: E712
+    if first is not None:
+        info["day_number"] = (p.taken_at.date() - first.date()).days + 1
+    if p.pose_category_id is not None:
+        same = (Photo.pose_category_id == p.pose_category_id, Photo.taken_at.is_not(None), Photo.excluded == False)  # noqa: E712
+        info["pose_total"] = s.exec(select(func.count()).select_from(Photo).where(*same)).one()
+        if not p.excluded:
+            earlier = s.exec(
+                select(func.count()).select_from(Photo).where(
+                    *same, or_(Photo.taken_at < p.taken_at, (Photo.taken_at == p.taken_at) & (Photo.id < p.id))
+                )
+            ).one()
+            info["pose_index"] = earlier + 1
+        prev = s.exec(select(func.max(Photo.taken_at)).where(*same, Photo.taken_at < p.taken_at, Photo.id != p.id)).first()
+        nxt = s.exec(select(func.min(Photo.taken_at)).where(*same, Photo.taken_at > p.taken_at, Photo.id != p.id)).first()
+        if prev is not None:
+            info["prev_gap_days"] = round((p.taken_at - prev).total_seconds() / 86400, 1)
+        if nxt is not None:
+            info["next_gap_days"] = round((nxt - p.taken_at).total_seconds() / 86400, 1)
+    return info
 
 
 # ----------------------------------------------------------------------------- edits

@@ -2,6 +2,11 @@
 
 Newest first. Each entry says what was done, what was verified, and what is next, so a new session can resume.
 
+## 2026-12-17 — Near-duplicates kept by default; richer photo details
+- `skip_near_duplicates` now defaults to **off**: similar-looking progress shots (same pose, same mirror) were being skipped as near-duplicates. Exact copies (same bytes) are still skipped. Libraries that never changed the setting pick up the new default; the toggle stays in Settings.
+- `GET /photos/{id}` returns `info`: file size, megapixels, camera from EXIF (make/model, lens, exposure, f-number, ISO, focal length, flash, software, UTC offset, GPS present), day number since the first dated photo, position in its pose group and gaps to the previous/next photo of that pose. Photo drawer shows Timeline and Camera cards.
+- Verified: full backend suite passes (2 new tests: near-duplicates kept by default, photo info); frontend builds; drawer checked in Chromium against a scratch library.
+
 ## 2026-11-24 — First-run tutorial and "show us your poses" before sorting
 - **Tutorial**: a 7-step walkthrough opens on first launch (empty library), ends on "Import my photos"; closing it marks it seen (`tutorial_seen` setting). Start here → **Replay tutorial**.
 - **Pose examples before sorting** (`services/onboarding.py`, `api/onboarding.py`, `pages/PoseSetup.tsx` at `/setup`): until the step is done, any import only finds joints and reads poses (`extract_landmarks` → new `pose_setup_prepare` job); nothing is classified. Physique photos = a body was found, not excluded, not marked "not me". Then per pose (all but Other) the user's own physique photos are shown, ranked by the built-in rule for that pose and then by closeness to the ones already picked; click to pick (sets the pose by hand = an example), or **skip** a pose they don't have. Left/right poses note that the other side's examples already count mirrored. Summary → **Sort my photos** runs classify (force) → align. Warns when only one pose has examples (the example matcher needs two; built-in rules sort until then).

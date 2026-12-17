@@ -74,7 +74,9 @@ class AppSettings(BaseModel):
     playback_fps: float = 2.0
     playback_crossfade: bool = True
     # import
-    skip_near_duplicates: bool = True
+    # off: similar-looking progress shots (same pose, same mirror) are real photos, not copies;
+    # exact copies (same bytes) are still skipped
+    skip_near_duplicates: bool = False
     # after a browser upload: landmarks -> group -> align the new photos
     auto_process_uploads: bool | None = None
     # first run: the tutorial was closed and photos have been processed

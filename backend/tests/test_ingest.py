@@ -12,7 +12,7 @@ from tests.conftest import make_image, save_image
 
 
 def _ingest(session, path, **kw):
-    settings = kw.pop("settings", AppSettings())
+    settings = kw.pop("settings", AppSettings(skip_near_duplicates=True))
     index = kw.pop("index", None) or ingest.load_phash_index(session)
     return ingest.ingest_file(
         session, path, source="folder", source_ref=str(path.parent), session_id=None, settings=settings, index=index, **kw
@@ -79,12 +79,24 @@ def test_near_duplicate_threshold(session, data_dir, tmp_path):
     assert rb.status == "near_duplicate"
     assert _ingest(session, c, index=idx).status == "accepted"
     # threshold 0 disables fuzzy matching (phash distance of a re-encode is > 0)
-    strict = AppSettings(phash_threshold=0)
+    strict = AppSettings(phash_threshold=0, skip_near_duplicates=True)
     d = save_image(tmp_path / "d.jpg", img.resize((301, 376)))
     assert _ingest(session, d, index=idx, settings=strict).status in ("accepted", "near_duplicate")
     # keep-anyway bypasses near-duplicate detection
     e = save_image(tmp_path / "e.jpg", img.resize((290, 362)))
     assert _ingest(session, e, index=idx, force=True).status == "accepted"
+
+
+def test_near_duplicates_kept_by_default(session, data_dir, tmp_path):
+    img = make_image(seed=5)
+    a = save_image(tmp_path / "a.png", img)
+    b = save_image(tmp_path / "b.jpg", img.resize((300, 375)))
+    idx = ingest.load_phash_index(session)
+    assert not AppSettings().skip_near_duplicates
+    assert _ingest(session, a, index=idx, settings=AppSettings()).status == "accepted"
+    assert _ingest(session, b, index=idx, settings=AppSettings()).status == "accepted"
+    # exact copies are still skipped
+    assert _ingest(session, a, index=idx, settings=AppSettings()).status == "duplicate"
 
 
 def test_ledger_skips_deleted_photo_on_reimport(session, data_dir, tmp_path):
