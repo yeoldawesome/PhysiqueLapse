@@ -195,3 +195,22 @@ def test_jobs_cancel_and_restart_recovery(client, tmp_path):
     assert client.post(f"/api/jobs/{jid}/cancel").status_code == 200  # cancelling a finished job is a no-op
     assert client.get("/api/jobs", params={"active": True}).json() == []
     assert len(client.get("/api/jobs").json()) >= 1
+
+
+def test_delete_jobs(client):
+    from sqlmodel import Session
+
+    from app.db import engine
+    from app.models import Job
+
+    with Session(engine()) as s:
+        rows = [Job(type="align_photos", lane="cv", status=st, params={}) for st in ("failed", "running", "failed", "cancelled", "done")]
+        s.add_all(rows)
+        s.commit()
+        ids = [r.id for r in rows]
+    assert client.delete(f"/api/jobs/{ids[0]}").status_code == 200
+    assert client.get(f"/api/jobs/{ids[0]}").status_code == 404
+    assert client.delete(f"/api/jobs/{ids[1]}").status_code == 409
+    assert client.post("/api/jobs/clear-failed").json() == {"deleted": 2}
+    assert client.get(f"/api/jobs/{ids[4]}").status_code == 200
+    assert client.get(f"/api/jobs/{ids[1]}").status_code == 200

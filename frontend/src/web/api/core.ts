@@ -1011,6 +1011,21 @@ route("POST", "/jobs/:id/cancel", (req) => {
   return jobToDict(j);
 });
 
+/** Remove a finished job (failed, cancelled or done) from the list. */
+route("DELETE", "/jobs/:id", (req) => {
+  const j = db.get("jobs", idParam(req));
+  if (!j) throw new HttpError(404, "job not found");
+  if (j.status === "queued" || j.status === "running") throw new HttpError(409, "job is still active: cancel it first");
+  db.delete("jobs", j.id);
+  return { deleted: 1 };
+});
+
+/** Remove every failed and cancelled job. */
+route("POST", "/jobs/clear-failed", () => {
+  const n = db.deleteWhere("jobs", (j) => j.status === "failed" || j.status === "cancelled");
+  return { deleted: n };
+});
+
 route("POST", "/jobs/:id/retry", (req) => {
   const j = db.get("jobs", idParam(req));
   if (!j) throw new HttpError(404, "job not found");

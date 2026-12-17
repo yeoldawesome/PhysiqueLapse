@@ -23,6 +23,29 @@ def list_jobs(active: bool = False, limit: int = 30, s: Session = Depends(get_se
     return [job_to_dict(j) for j in rows]
 
 
+@router.post("/clear-failed")
+def clear_failed(s: Session = Depends(get_session)) -> dict[str, Any]:
+    """Remove every failed and cancelled job."""
+    rows = s.exec(select(Job).where(Job.status.in_(["failed", "cancelled"]))).all()
+    for j in rows:
+        s.delete(j)
+    s.commit()
+    return {"deleted": len(rows)}
+
+
+@router.delete("/{job_id}")
+def delete_job(job_id: int, s: Session = Depends(get_session)) -> dict[str, Any]:
+    """Remove a finished job (failed, cancelled or done) from the list."""
+    j = s.get(Job, job_id)
+    if j is None:
+        raise HTTPException(404, "job not found")
+    if j.status in ("queued", "running"):
+        raise HTTPException(409, "job is still active: cancel it first")
+    s.delete(j)
+    s.commit()
+    return {"deleted": 1}
+
+
 @router.get("/{job_id}")
 def get_job(job_id: int, s: Session = Depends(get_session)) -> dict[str, Any]:
     j = s.get(Job, job_id)

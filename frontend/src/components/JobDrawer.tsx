@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState } from "react";
-import { ChevronDown, ChevronUp, RotateCcw, X } from "lucide-react";
+import { ChevronDown, ChevronUp, RotateCcw, Trash2, X } from "lucide-react";
 import { useQueryClient } from "@tanstack/react-query";
 import { useJobs } from "../api/queries";
-import { post } from "../api/client";
+import { del, post } from "../api/client";
 import type { Job } from "../api/types";
 import { toast } from "../lib/toast";
 
@@ -85,6 +85,15 @@ export default function JobDrawer({ rail = false, open = false, onClose }: { rai
           {active.length > 0 ? `${active.length} job${active.length > 1 ? "s" : ""} running` : "Recent jobs"}
         </span>
         <div className="ml-auto flex items-center gap-1">
+          {shown.filter((j) => j.status === "failed" || j.status === "cancelled").length > 1 && (
+            <button
+              className="btn btn-ghost btn-sm text-[11px]"
+              title="delete every failed and cancelled job"
+              onClick={() => post("/jobs/clear-failed").then(() => qc.invalidateQueries({ queryKey: ["jobs"] })).catch((e: Error) => toast.error(e.message))}
+            >
+              <Trash2 size={13} /> failed
+            </button>
+          )}
           {rail && (
             <button className="btn btn-ghost btn-sm" title="close" onClick={onClose}>
               <X size={13} />
@@ -119,6 +128,16 @@ export default function JobDrawer({ rail = false, open = false, onClose }: { rai
                     onClick={() => post(`/jobs/${j.id}/cancel`).catch((e: Error) => toast.error(e.message))}
                   >
                     <X size={12} />
+                  </button>
+                )}
+                {(j.status === "failed" || j.status === "cancelled") && (
+                  <button
+                    className="btn btn-ghost btn-sm"
+                    title="delete this job"
+                    aria-label="delete job"
+                    onClick={() => del(`/jobs/${j.id}`).then(() => qc.invalidateQueries({ queryKey: ["jobs"] })).catch((e: Error) => toast.error(e.message))}
+                  >
+                    <Trash2 size={12} />
                   </button>
                 )}
                 {(j.status === "failed" || j.status === "cancelled") && (

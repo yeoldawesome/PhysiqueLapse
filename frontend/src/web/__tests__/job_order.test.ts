@@ -65,3 +65,28 @@ describe("framing migration", () => {
     expect(db.get("categories", custom.id)!.framing_zoom).toBe(0.25);
   });
 });
+
+describe("deleting jobs", () => {
+  it("deletes finished jobs, refuses active ones, clears failed in one go", async () => {
+    const { handle } = await import("../router");
+    await import("../api/core");
+    const call = async (method: string, url: string) => {
+      const r = await handle(method, url, new Headers(), null);
+      const text = typeof r.body === "string" ? r.body : r.body ? await r.body.text() : "";
+      return { status: r.status, data: text ? JSON.parse(text) : null };
+    };
+    const mk = (status: string) =>
+      db.insert("jobs", { type: "align_photos", lane: "cv", status, done: 0, total: 0, message: "", params: {}, result: {}, error: null, created_at: "", started_at: null, finished_at: null } as any);
+    const failed = mk("failed");
+    const running = mk("running");
+    expect((await call("DELETE", `/jobs/${failed.id}`)).status).toBe(200);
+    expect(db.get("jobs", failed.id)).toBeUndefined();
+    expect((await call("DELETE", `/jobs/${running.id}`)).status).toBe(409);
+    mk("failed");
+    mk("cancelled");
+    const done = mk("done");
+    expect((await call("POST", "/jobs/clear-failed")).data).toEqual({ deleted: 2 });
+    expect(db.get("jobs", done.id)).toBeTruthy();
+    expect(db.get("jobs", running.id)).toBeTruthy();
+  });
+});
