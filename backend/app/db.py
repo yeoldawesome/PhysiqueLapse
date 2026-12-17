@@ -16,7 +16,7 @@ from .models import Metric, PoseCategory, Setting
 
 log = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 12
+SCHEMA_VERSION = 13
 
 # one engine per library database (see tenancy.py); a library's schema is created / migrated
 # the first time it is used in this process
@@ -162,6 +162,12 @@ _MIGRATIONS: dict[int, list[str]] = {
     ],
     # 12: daily-series alignment (since removed)
     12: [],
+    # 13: automatic groups start at 100% framing (they were made at 25%); realign them
+    13: [
+        "UPDATE alignments SET stale = 1 WHERE pose_category_id IN "
+        "(SELECT id FROM pose_categories WHERE rule_key IS NULL AND framing_zoom = 0.25)",
+        "UPDATE pose_categories SET framing_zoom = 1.0 WHERE rule_key IS NULL AND framing_zoom = 0.25",
+    ],
 }
 
 

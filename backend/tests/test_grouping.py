@@ -138,7 +138,7 @@ def test_merge_moves_photos_and_marks_their_alignments_stale(session):
     assert session.get(Alignment, photo.id).stale
 
 
-def test_new_automatic_groups_default_to_25_percent_framing(session, monkeypatch):
+def test_new_automatic_groups_default_to_100_percent_framing(session, monkeypatch):
     photos = [
         Photo(sha256=f"group-framing-{i}", original_path=f"originals/{i}.jpg", original_filename=f"{i}.jpg", ext=".jpg")
         for i in range(2)
@@ -161,4 +161,4 @@ def test_new_automatic_groups_default_to_25_percent_framing(session, monkeypatch
 
     groups = session.exec(select(PoseCategory).where(PoseCategory.name.like("Group %"))).all()
     assert len(groups) == 1
-    assert groups[0].framing_zoom == 0.25
+    assert groups[0].framing_zoom == 1.0

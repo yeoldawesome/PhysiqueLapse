@@ -2,6 +2,11 @@
 
 Newest first. Each entry says what was done, what was verified, and what is next, so a new session can resume.
 
+## 2026-12-17 — Align before the abs / sleeves / face checks; groups frame at 100%
+- Order: classify / group no longer queue the abs, sleeves, face (and people) checks when an `align_photos` follows in the same chain; `align_photos` queues them when it finishes. Standalone classify / group still queue them right away.
+- New automatic groups get `framing_zoom = 1.0` (was 0.25). Schema v13 moves existing automatic groups still at 25% to 100% and marks their alignments out of date (realign to refresh the frames).
+- Verified: 178 backend tests pass (3 new: chain order, align queues the checks, v12 → v13 migration).
+
 ## 2026-12-17 — Near-duplicates kept by default; richer photo details
 - `skip_near_duplicates` now defaults to **off**: similar-looking progress shots (same pose, same mirror) were being skipped as near-duplicates. Exact copies (same bytes) are still skipped. Libraries that never changed the setting pick up the new default; the toggle stays in Settings.
 - `GET /photos/{id}` returns `info`: file size, megapixels, camera from EXIF (make/model, lens, exposure, f-number, ISO, focal length, flash, software, UTC offset, GPS present), day number since the first dated photo, position in its pose group and gaps to the previous/next photo of that pose. Photo drawer shows Timeline and Camera cards.

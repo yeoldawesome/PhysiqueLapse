@@ -40,7 +40,7 @@ FACE_POINTS = ("nose", "left_eye", "right_eye")
 UNGROUPED = "Ungrouped"
 DEFAULT_THRESHOLD = 0.15
 DEFAULT_MIN_SIZE = 20
-DEFAULT_FRAMING_ZOOM = 0.25
+DEFAULT_FRAMING_ZOOM = 1.0
 
 
 @dataclass
@@ -396,7 +396,7 @@ def job_group(ctx: JobContext, params: dict) -> dict:
         result = apply(s, threshold, min_size)
     from .classify import _queue_abs_check
 
-    _queue_abs_check()
+    _queue_abs_check(params)
     return {**result, "message": result["message"]}
 
 

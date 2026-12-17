@@ -336,9 +336,16 @@ def refine_arm(rule_key: str | None, vec: list[float] | None, cats_by_key: dict[
     return None
 
 
-def _queue_abs_check() -> None:
+def _align_follows(params: dict | None) -> bool:
+    return any((step or {}).get("type") == "align_photos" for step in (params or {}).get("chain") or [])
+
+
+def _queue_abs_check(params: dict | None = None) -> None:
     """Keep the abs, sleeves and face checks up to date with the poses: after classifying, check
-    any photos not yet checked (a no-op when all are checked)."""
+    any photos not yet checked (a no-op when all are checked). When alignment is still to come
+    in this chain, the checks wait for it: photos are aligned first, then checked."""
+    if _align_follows(params):
+        return
     try:
         from ..jobs import runner
         from .clip_backend import available
@@ -370,7 +377,7 @@ def job_classify(ctx: JobContext, params: dict) -> dict:
             from .grouping import assign_new
 
             counts = assign_new(s, ids)
-            _queue_abs_check()
+            _queue_abs_check(params)
             return {
                 "message": f"Grouped {counts['grouped']} new photos; {counts['ungrouped']} left ungrouped",
                 **counts,
@@ -450,7 +457,7 @@ def job_classify(ctx: JobContext, params: dict) -> dict:
                 ctx.progress(i, total)
         s.commit()
     method = "your examples" if model else "built-in rules"
-    _queue_abs_check()
+    _queue_abs_check(params)
     if not total:
         msg = "Nothing new to classify (use Settings → Reclassify all to redo every photo)"
     elif ids or force:

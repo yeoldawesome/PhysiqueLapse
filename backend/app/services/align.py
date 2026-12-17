@@ -609,6 +609,9 @@ def job_align(ctx: JobContext, params: dict) -> dict:
         msg += f"; skipped: {'; '.join(skipped_cats)}"
     if errors:
         msg += f"; {len(errors)} failed"
+    from .classify import _queue_abs_check
+
+    _queue_abs_check(params)  # abs, sleeves and face checks run after the photos are aligned
     return {"message": msg, "aligned": done_total, "skipped_categories": skipped_cats, "errors": errors[:20]}
 
 
