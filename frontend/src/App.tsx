@@ -18,6 +18,8 @@ import {
   type LucideIcon,
 } from "lucide-react";
 import JobDrawer from "./components/JobDrawer";
+import JobRing from "./components/JobRing";
+import { useSideRail } from "./lib/layout";
 import Toasts from "./components/Toasts";
 import { useDashboard } from "./api/queries";
 import { useOnboarding } from "./api/onboarding";
@@ -175,8 +177,13 @@ function Shell() {
   const { data: onboarding } = useOnboarding();
   const [tutorialClosed, setTutorialClosed] = useState(false);
   const [more, setMore] = useState(false);
+  const rail = useSideRail();
+  const [jobsOpen, setJobsOpen] = useState(false);
   const loc = useLocation();
-  useEffect(() => setMore(false), [loc.pathname]);
+  useEffect(() => {
+    setMore(false);
+    setJobsOpen(false);
+  }, [loc.pathname]);
   const count = <div className="mt-auto px-4 py-3 text-[11px] text-muted">{b.photos != null ? `${b.photos} photos` : "…"}</div>;
   const moreActive = !TABS.some((t) => (t.end ? loc.pathname === t.to : loc.pathname.startsWith(t.to)));
   return (
@@ -200,8 +207,8 @@ function Shell() {
           </div>
         </main>
         <InstallHint />
-        {/* phone: bottom tab bar */}
-        <nav className="flex shrink-0 border-t border-border bg-panel pb-[env(safe-area-inset-bottom)] md:hidden">
+        {/* phone: bottom tab bar (or the right-side rail below) */}
+        <nav className={`${rail ? "hidden" : "flex"} shrink-0 border-t border-border bg-panel pb-[env(safe-area-inset-bottom)] md:hidden`}>
           {TABS.map(({ to, label, icon: Icon, end }) => (
             <NavLink
               key={to}
@@ -224,6 +231,33 @@ function Shell() {
           </button>
         </nav>
       </div>
+      {/* phone with a side strip (or chosen in Settings): job ring, then the menu, stacked on the right */}
+      {rail && (
+        <nav className="flex w-16 shrink-0 flex-col items-center gap-1 border-l border-border bg-panel pb-[env(safe-area-inset-bottom)] pr-[env(safe-area-inset-right)] pt-[calc(0.5rem+env(safe-area-inset-top))] md:hidden">
+          <JobRing open={jobsOpen} onToggle={() => setJobsOpen((o) => !o)} />
+          <div className="my-1 h-px w-10 bg-border" />
+          {TABS.map(({ to, label, icon: Icon, end }) => (
+            <NavLink
+              key={to}
+              to={to}
+              end={end}
+              className={({ isActive }) => `relative flex h-14 w-14 flex-col items-center justify-center gap-0.5 rounded-lg text-[10px] ${isActive ? "bg-panel-2 text-accent" : "text-muted"}`}
+            >
+              <Icon size={22} />
+              {label}
+              {to === "/library" && b.needsReview > 0 && <span className="absolute right-3 top-2 h-2 w-2 rounded-full bg-warn" />}
+            </NavLink>
+          ))}
+          <button
+            className={`relative flex h-14 w-14 flex-col items-center justify-center gap-0.5 rounded-lg text-[10px] ${moreActive || more ? "bg-panel-2 text-accent" : "text-muted"}`}
+            onClick={() => setMore(true)}
+          >
+            <Menu size={22} />
+            More
+            {(b.review > 0 || b.notMe > 0) && <span className="absolute right-3 top-2 h-2 w-2 rounded-full bg-accent" />}
+          </button>
+        </nav>
+      )}
       {/* phone: every page, as a sheet from the bottom */}
       {more && (
         <div className="fixed inset-0 z-50 flex flex-col justify-end bg-black/60 md:hidden" onClick={() => setMore(false)}>
@@ -243,8 +277,8 @@ function Shell() {
         </div>
       )}
       <Tutorial open={!!onboarding?.show_tutorial && !tutorialClosed} onClose={() => setTutorialClosed(true)} />
-      <JobDrawer />
-      <Toasts />
+      <JobDrawer rail={rail} open={jobsOpen} onClose={() => setJobsOpen(false)} />
+      <Toasts rail={rail} />
     </div>
   );
 }

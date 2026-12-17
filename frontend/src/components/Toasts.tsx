@@ -1,11 +1,17 @@
 import { X } from "lucide-react";
 import { dismiss, useToasts } from "../lib/toast";
 
-export default function Toasts() {
+export default function Toasts({ rail = false }: { rail?: boolean } = {}) {
   const toasts = useToasts();
   if (toasts.length === 0) return null;
   return (
-    <div className="pointer-events-none fixed left-1/2 top-[calc(0.75rem+env(safe-area-inset-top))] z-[60] flex w-[calc(100%-1.5rem)] -translate-x-1/2 flex-col gap-2 md:w-auto">
+    <div
+      className={
+        rail
+          ? "pointer-events-none fixed left-3 right-[calc(4.75rem+env(safe-area-inset-right))] top-[calc(0.75rem+env(safe-area-inset-top))] z-[60] flex flex-col gap-2"
+          : "pointer-events-none fixed left-1/2 top-[calc(0.75rem+env(safe-area-inset-top))] z-[60] flex w-[calc(100%-1.5rem)] -translate-x-1/2 flex-col gap-2 md:w-auto"
+      }
+    >
       {toasts.map((t) => (
         <div
           key={t.id}

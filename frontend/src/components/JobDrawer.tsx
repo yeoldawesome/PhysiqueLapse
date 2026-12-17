@@ -21,7 +21,8 @@ function Bar({ job }: { job: Job }) {
   );
 }
 
-export default function JobDrawer() {
+/** `rail`: the phone's right-side rail shows progress as a ring; this list opens from it (`open`). */
+export default function JobDrawer({ rail = false, open = false, onClose }: { rail?: boolean; open?: boolean; onClose?: () => void } = {}) {
   const { data: jobs } = useJobs();
   const qc = useQueryClient();
   const [collapsed, setCollapsed] = useState(false);
@@ -66,27 +67,43 @@ export default function JobDrawer() {
     return now - t < 15_000;
   };
   const recent = jobs.filter((j) => j.status !== "queued" && j.status !== "running" && j.id > dismissedBefore && fresh(j)).slice(0, 4);
-  const shown = [...active, ...recent];
-  if (shown.length === 0) return null;
+  // in the rail the ring is the summary: the list shows the last few jobs whenever it is opened
+  const shown = rail ? [...active, ...jobs.filter((j) => j.status !== "queued" && j.status !== "running").slice(0, 6)] : [...active, ...recent];
+  if (rail && !open) return null;
+  if (shown.length === 0 && !rail) return null;
 
   return (
-    <div className="fixed bottom-[calc(4rem+env(safe-area-inset-bottom))] left-3 right-3 z-40 overflow-hidden md:bottom-3 md:left-auto md:w-80 rounded-lg border border-border bg-panel shadow-2xl">
+    <div
+      className={
+        rail
+          ? "fixed right-[calc(4.5rem+env(safe-area-inset-right))] top-[calc(0.75rem+env(safe-area-inset-top))] z-40 w-[min(20rem,calc(100vw-6rem))] overflow-hidden rounded-lg border border-border bg-panel shadow-2xl"
+          : "fixed bottom-[calc(4rem+env(safe-area-inset-bottom))] left-3 right-3 z-40 overflow-hidden md:bottom-3 md:left-auto md:w-80 rounded-lg border border-border bg-panel shadow-2xl"
+      }
+    >
       <div className="flex items-center gap-2 border-b border-border px-3 py-2 text-xs">
         <span className="font-medium">
           {active.length > 0 ? `${active.length} job${active.length > 1 ? "s" : ""} running` : "Recent jobs"}
         </span>
         <div className="ml-auto flex items-center gap-1">
-          {recent.length > 0 && (
+          {rail && (
+            <button className="btn btn-ghost btn-sm" title="close" onClick={onClose}>
+              <X size={13} />
+            </button>
+          )}
+          {!rail && recent.length > 0 && (
             <button className="btn btn-ghost btn-sm" title="clear finished" onClick={() => setDismissedBefore(Math.max(...recent.map((j) => j.id)))}>
               <X size={13} />
             </button>
           )}
-          <button className="btn btn-ghost btn-sm" onClick={() => setCollapsed((c) => !c)}>
-            {collapsed ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
-          </button>
+          {!rail && (
+            <button className="btn btn-ghost btn-sm" onClick={() => setCollapsed((c) => !c)}>
+              {collapsed ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
+            </button>
+          )}
         </div>
       </div>
-      {!collapsed && (
+      {rail && shown.length === 0 && <div className="px-3 py-3 text-xs text-muted">No jobs yet.</div>}
+      {(rail || !collapsed) && (
         <ul className="max-h-72 divide-y divide-border overflow-auto">
           {shown.map((j) => (
             <li key={j.id} className="px-3 py-2">

@@ -9,6 +9,7 @@ import type { Job } from "../api/types";
 import { useQueryClient } from "@tanstack/react-query";
 import { toast } from "../lib/toast";
 import AppVersion from "../components/AppVersion";
+import { setMenuSide, useMenuSide, type MenuSide } from "../lib/layout";
 import { mergeGroup } from "../api/grouping";
 
 interface GpuTest {
@@ -820,9 +821,34 @@ export default function Settings() {
           </section>
         )}
 
+        <MenuSideSetting />
         <DeleteAllPhotos count={system?.photos ?? 0} />
         <AppVersion />
       </div>
     </div>
+  );
+}
+
+function MenuSideSetting() {
+  const side = useMenuSide();
+  const opts: [MenuSide, string][] = [
+    ["auto", "Automatic"],
+    ["right", "Right side"],
+    ["bottom", "Bottom"],
+  ];
+  return (
+    <section className="card p-4 md:hidden">
+      <h2 className="mb-1 font-medium">Phone menu</h2>
+      <p className="mb-2 text-xs text-muted">
+        Right side: job progress as a ring (tap it for the job list) with the menu stacked below it. Automatic picks it on phones that show their status in a strip beside the app.
+      </p>
+      <div className="flex gap-1.5">
+        {opts.map(([v, label]) => (
+          <button key={v} className={`btn btn-sm flex-1 justify-center ${side === v ? "btn-primary" : ""}`} onClick={() => setMenuSide(v)}>
+            {label}
+          </button>
+        ))}
+      </div>
+    </section>
   );
 }
